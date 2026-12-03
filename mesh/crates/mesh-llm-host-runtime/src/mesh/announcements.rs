@@ -39,6 +39,8 @@ pub(crate) struct LocalAnnouncementData {
     gpu_compute_tflops_fp32: Option<String>,
     gpu_compute_tflops_fp16: Option<String>,
     inference_admission_state: Option<crate::proto::node::InferenceAdmissionState>,
+    /// Cumulative completion tokens from the routing metrics, for gossip.
+    cumulative_completion_tokens: Option<u64>,
 }
 
 pub fn backfill_legacy_descriptors(ann: &mut PeerAnnouncement) {
@@ -177,6 +179,12 @@ impl Node {
             )
             .await,
             inference_admission_state: activity_advertisement.admission_state,
+            // Additional memberships share the primary node's counters.
+            cumulative_completion_tokens: (!self.is_membership).then(|| {
+                self.routing_metrics
+                    .status_snapshot(0)
+                    .cumulative_completion_tokens
+            }),
         }
     }
 
@@ -247,6 +255,7 @@ impl Node {
 
     pub(crate) async fn local_descriptors_with_plugins(&self) -> Vec<ServedModelDescriptor> {
         let mut descriptors = self.served_model_descriptors.lock().await.clone();
+        self.mark_receipts(&mut descriptors);
         descriptors.extend(self.plugin_inference_descriptors().await);
         descriptors
     }
@@ -305,6 +314,7 @@ impl Node {
             direct_admission_proof: data.direct_admission_proof,
             artifact_transfer_supported: !self.full_model_only && data.artifact_transfer_supported,
             stage_protocol_generation_supported: !self.full_model_only && !self.is_membership,
+            stage_protocol_v17_supported: false,
             stage_status_list_supported: !self.full_model_only && !self.is_membership,
             local_gguf_content_id_supported: !self.full_model_only,
             // Full-model attachments cannot participate in stage scheduling.
@@ -315,6 +325,8 @@ impl Node {
             persistent_lane_marker_supported: true,
             refuses_peer_model_downloads: !self.peer_stage_source_fetch.allows_fetch(),
             advertised_model_throughput: data.advertised_model_throughput,
+            cumulative_completion_tokens: data.cumulative_completion_tokens,
+            cumulative_prompt_tokens: None,
             cache_affinity: data.cache_affinity,
             latency_ms: None,
             latency_source: None,
@@ -345,6 +357,7 @@ mod plugin_descriptor_tests {
             protocol: protocol.map(str::to_string),
             address: "http://127.0.0.1:1".into(),
             models: models.iter().map(|model| (*model).to_string()).collect(),
+            observe_local_inference: false,
         }
     }
 

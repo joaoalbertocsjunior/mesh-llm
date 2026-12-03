@@ -320,6 +320,7 @@ impl Node {
             public_addr,
             quic_bind,
             relay_policy: config.relay.policy,
+            dns_fallback: self.dns_fallback,
             owner_keypair: Some(owner_keypair),
             local_mesh_requirements: crate::MeshRequirements::unrestricted(),
             local_endpoints: self.local_endpoints.clone(),
@@ -329,6 +330,7 @@ impl Node {
             gossip_verification: Arc::default(),
             gossip_encoder: Arc::default(),
             gossip_reply_limiter: Arc::default(),
+            peer_discovery: Arc::default(),
             plugin_message_history: Default::default(),
             direct_rescue_endpoints: super::super::direct_rescue::DirectRescueEndpoints::default(),
             host_role_claims: Arc::new(Mutex::new(HostRoleClaims::default())),
@@ -401,6 +403,11 @@ impl Node {
             serving_models: self.serving_models.clone(),
             startup_models_resolving: self.startup_models_resolving.clone(),
             served_model_descriptors: self.served_model_descriptors.clone(),
+            // Membership nodes have a distinct iroh keypair from the main node,
+            // while local Skippy runtimes sign receipts with the main node's key.
+            // Never advertise receipts on a membership node until per-membership
+            // signing keys exist.
+            receipt_models: Arc::default(),
             served_model_generations: self.served_model_generations.clone(),
             served_model_weights_ports: self.served_model_weights_ports.clone(),
             model_runtime_descriptors: self.model_runtime_descriptors.clone(),
@@ -431,6 +438,7 @@ impl Node {
             config_state: self.config_state.clone(),
             live_request_defaults: self.live_request_defaults.clone(),
             peer_blocks: self.peer_blocks.clone(),
+            receipt_audits: self.receipt_audits.clone(),
             route_target_health: self.route_target_health.clone(),
             config_revision_tx: self.config_revision_tx.clone(),
             activity_policy_guard: self.activity_policy_guard.clone(),
@@ -439,6 +447,8 @@ impl Node {
             peer_stage_source_fetch: self.peer_stage_source_fetch,
             runtime_intents: self.runtime_intents.clone(),
             runtime_instance_lifecycles: self.runtime_instance_lifecycles.clone(),
+            policy_store: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            policy_applicator: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
         // The mesh ID is set before the first peer can offer its own.
         if let Err(error) = node
@@ -505,13 +515,19 @@ impl Node {
         &self,
         config: &MembershipNodeConfig<'_>,
     ) -> Result<(Endpoint, QuicBindSelection)> {
+        let dns_fallback = self.dns_fallback;
         let bind = |port| QuicBindSelection {
             ip: self.quic_bind.ip,
             port,
         };
         if let Some(port) = config.quic_port {
-            match bind_mesh_endpoint(config.secret_key.clone(), config.relay, bind(Some(port)))
-                .await
+            match bind_mesh_endpoint(
+                config.secret_key.clone(),
+                config.relay,
+                bind(Some(port)),
+                dns_fallback,
+            )
+            .await
             {
                 Ok(endpoint) => return Ok((endpoint, bind(Some(port)))),
                 Err(error) => tracing::info!(
@@ -520,8 +536,13 @@ impl Node {
                 ),
             }
         }
-        let endpoint =
-            bind_mesh_endpoint(config.secret_key.clone(), config.relay, bind(None)).await?;
+        let endpoint = bind_mesh_endpoint(
+            config.secret_key.clone(),
+            config.relay,
+            bind(None),
+            dns_fallback,
+        )
+        .await?;
         Ok((endpoint, bind(None)))
     }
 }

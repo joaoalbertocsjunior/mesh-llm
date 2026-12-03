@@ -198,21 +198,6 @@ impl Node {
         ))
     }
 
-    /// A stage serves its coordinator's requests no higher than this node
-    /// serves `requester`, whatever tier each message claims.
-    pub(super) async fn cap_stage_load_tier(
-        &self,
-        requester: EndpointId,
-        request: &mut crate::inference::skippy::StageControlRequest,
-    ) {
-        if let crate::inference::skippy::StageControlRequest::Load(load)
-        | crate::inference::skippy::StageControlRequest::LoadLocal(load) = request
-        {
-            let tier = self.peer_request_tier(requester).await;
-            load.max_request_tier = Some(tier.as_str().to_owned());
-        }
-    }
-
     pub(crate) async fn handle_stage_control(
         &self,
         remote: EndpointId,
@@ -229,8 +214,7 @@ impl Node {
             remote.fmt_short()
         );
 
-        let mut request = stage_control_request_from_proto(frame)?;
-        self.cap_stage_load_tier(remote, &mut request).await;
+        let request = stage_control_request_from_proto(frame)?;
         // #2217: Claim/Load are already identity-bound by the conversion;
         // Status/Inventory carry no coordinator identity in the command body,
         // so the authenticated requester must be a participant of the
@@ -353,11 +337,39 @@ impl Node {
     /// topology would deadlock pre-topology planning; it is admitted for any
     /// authenticated, mesh-admitted peer, and the write commands it gates
     /// stay identity-bound.
+    /// A client-only node never serves stages (it starts with no VRAM), so
+    /// peers may not make it claim, load or stop one. Inventory and Status
+    /// stay readable so split planning can still probe and skip it.
+    async fn refuse_remote_stage_writes_on_client(
+        &self,
+        remote: EndpointId,
+        request: &crate::inference::skippy::StageControlRequest,
+    ) -> anyhow::Result<()> {
+        use crate::inference::skippy::StageControlRequest;
+        let writes_stage = matches!(
+            request,
+            StageControlRequest::Claim(_)
+                | StageControlRequest::Load(_)
+                | StageControlRequest::LoadLocal(_)
+                | StageControlRequest::Stop(_)
+        );
+        if writes_stage && matches!(self.role().await, super::NodeRole::Client) {
+            tracing::warn!(
+                %remote,
+                "rejecting remote stage-control write on a client-only node"
+            );
+            anyhow::bail!("client-only node does not serve stages");
+        }
+        Ok(())
+    }
+
     pub(crate) async fn authorize_remote_stage_control_request(
         &self,
         remote: EndpointId,
         request: &crate::inference::skippy::StageControlRequest,
     ) -> anyhow::Result<()> {
+        self.refuse_remote_stage_writes_on_client(remote, request)
+            .await?;
         let topologies = self
             .stage_topologies
             .lock()

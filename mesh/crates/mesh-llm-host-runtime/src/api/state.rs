@@ -192,6 +192,7 @@ pub struct LocalModelInterest {
 pub struct MeshApi {
     pub(super) inner: Arc<Mutex<ApiInner>>,
     pub(super) capture_node: mesh::Node,
+    pub(super) policy_store: std::sync::Arc<crate::policy::PolicyStore>,
 }
 
 pub(super) struct ApiInner {
@@ -212,6 +213,7 @@ pub(super) struct ApiInner {
     pub(super) openai_guardrails: Option<OpenAiGuardrailsPayload>,
     pub(super) draft_name: Option<String>,
     pub(super) api_port: u16,
+    pub(super) api_listen_all: bool,
     pub(super) model_size_bytes: u64,
     pub(super) mesh_name: Option<String>,
     pub(super) mesh_region: Option<String>,

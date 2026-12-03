@@ -102,11 +102,13 @@ pub(super) fn minimal_valid_config() -> MeshConfig {
         telemetry: Default::default(),
         analytics: Default::default(),
         updates: Default::default(),
+        network: Default::default(),
         defaults: None,
         runtime: Default::default(),
         models: vec![],
         plugins: vec![],
         logging: Default::default(),
+        receipts: Default::default(),
         extra: Default::default(),
     }
 }

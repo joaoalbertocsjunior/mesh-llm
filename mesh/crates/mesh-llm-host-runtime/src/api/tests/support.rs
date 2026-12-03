@@ -278,6 +278,7 @@ async fn build_inference_endpoint_plugin_manager(models: &[&str]) -> plugin::Plu
             protocol: None,
             address: "http://127.0.0.1:8000/v1".into(),
             models: models.iter().map(|model| (*model).to_string()).collect(),
+            observe_local_inference: false,
         }])
         .await;
     plugin_manager
@@ -673,6 +674,7 @@ fn make_test_peer(
         release_attestation_summary: crate::ReleaseAttestationSummary::default(),
         artifact_transfer_supported: false,
         stage_protocol_generation_supported: false,
+        stage_protocol_v17_supported: false,
         stage_status_list_supported: false,
         local_gguf_content_id_supported: false,
         decode_batch_policy_supported: false,
@@ -682,6 +684,8 @@ fn make_test_peer(
         refuses_peer_model_downloads: false,
         owner_summary: crate::crypto::OwnershipSummary::default(),
         advertised_model_throughput: vec![],
+        cumulative_completion_tokens: None,
+        cumulative_prompt_tokens: None,
         cache_affinity: None,
 
         display_rtt: None,
@@ -1074,7 +1078,6 @@ async fn seed_runtime_data_api_state(state: &MeshApi) {
             manifest_sha256: Some("manifest-sha".into()),
             source_model_path: Some("/models/test.gguf".into()),
             source_model_sha256: Some("source-sha".into()),
-            split_certification: Some("certified".into()),
             source_model_bytes: Some(1_234),
             materialized_path: Some("/tmp/mesh/stage-0.gguf".into()),
             materialized_pinned: true,
@@ -1113,6 +1116,8 @@ async fn seed_runtime_data_api_state(state: &MeshApi) {
             dflash_target_layers: None,
             dflash_context_window: None,
             dflash_feature_encodings: Vec::new(),
+            issues_receipts: false,
+            receipts_keep_recurrent_state: None,
         },
     )
     .await;
@@ -1171,10 +1176,6 @@ fn assert_runtime_status_payload(status_body: &serde_json::Value) {
     assert_eq!(
         status_body["runtime"]["stages"][0]["package_ref"],
         json!("hf://mesh/test-model")
-    );
-    assert_eq!(
-        status_body["runtime"]["stages"][0]["split_certification"],
-        json!("certified")
     );
     assert_eq!(
         status_body["runtime"]["stages"][0]["materialized_pinned"],

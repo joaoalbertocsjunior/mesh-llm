@@ -96,9 +96,10 @@ pub(super) fn format_command(command: &Command, assembly: &mut SummaryAssembly) 
         }
         Command::Load { port, .. } => runtime::format_local_model("load", *port, assembly),
         Command::Unload { port, .. } => runtime::format_local_model("unload", *port, assembly),
-        Command::Status { port } => {
+        Command::Status { port, json } => {
             assembly.command.push_str(" status");
             assembly.port(*port, DEFAULT_LOCAL_PORT);
+            assembly.flag("json", *json);
         }
         Command::Discover(DiscoverArgs {
             name,
@@ -135,7 +136,7 @@ pub(super) fn format_command(command: &Command, assembly: &mut SummaryAssembly) 
             model_id,
             flavor,
             timeout,
-            mesh_llm_ref,
+            skippy_ref,
             dry_run,
             confirm,
             follow,
@@ -153,7 +154,7 @@ pub(super) fn format_command(command: &Command, assembly: &mut SummaryAssembly) 
                 model_id,
                 flavor,
                 timeout,
-                mesh_llm_ref,
+                skippy_ref,
                 dry_run: *dry_run,
                 confirm: *confirm,
                 follow: *follow,
@@ -166,6 +167,9 @@ pub(super) fn format_command(command: &Command, assembly: &mut SummaryAssembly) 
             },
             assembly,
         ),
+        Command::Policy { command } => {
+            administration::format_policy(command, assembly);
+        }
         Command::ExternalPlugin(args) => {
             assembly.command.push_str(" external-plugin");
             assembly.redact("argv", !args.is_empty());

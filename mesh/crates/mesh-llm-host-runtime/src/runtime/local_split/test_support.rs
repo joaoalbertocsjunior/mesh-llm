@@ -63,7 +63,6 @@ pub(super) fn stage_load_request(load_mode: LoadMode) -> skippy::StageLoadReques
         model_path: Some("/models/qwen.gguf".to_string()),
         source_model_bytes: Some(4_900_000_000),
         source_model_sha256: None,
-        split_certification: None,
         local_source_required: false,
         projector_path: None,
         projector_use_gpu: None,
@@ -90,6 +89,7 @@ pub(super) fn stage_load_request(load_mode: LoadMode) -> skippy::StageLoadReques
         runtime_settings: Default::default(),
         native_mtp_enabled: true,
         dflash: None,
+        issue_receipts: false,
         shutdown_generation: 1,
         coordinator_term: 1,
         coordinator_id: None,
@@ -97,7 +97,6 @@ pub(super) fn stage_load_request(load_mode: LoadMode) -> skippy::StageLoadReques
         load_mode,
         upstream: None,
         downstream: None,
-        max_request_tier: None,
     }
 }
 
@@ -113,6 +112,7 @@ fn split_generation_cli_device_override_survives_pinned_stage_selection() {
         ..Default::default()
     };
     let pinned_gpu = crate::runtime::StartupPinnedGpuTarget {
+        unified_memory: false,
         index: 0,
         stable_id: "pci:0000:65:00.0".to_string(),
         backend_device: "CUDA0".to_string(),
@@ -180,6 +180,7 @@ pub(super) fn split_test_peer(
         release_attestation_summary: crate::ReleaseAttestationSummary::default(),
         artifact_transfer_supported: false,
         stage_protocol_generation_supported,
+        stage_protocol_v17_supported: false,
         stage_status_list_supported: false,
         local_gguf_content_id_supported: stage_protocol_generation_supported,
         decode_batch_policy_supported: stage_protocol_generation_supported,
@@ -188,6 +189,8 @@ pub(super) fn split_test_peer(
         persistent_lane_marker_supported: false,
         refuses_peer_model_downloads: false,
         advertised_model_throughput: vec![],
+        cumulative_completion_tokens: None,
+        cumulative_prompt_tokens: None,
         cache_affinity: None,
 
         display_rtt: None,
@@ -344,7 +347,6 @@ pub(super) fn runtime_status_for_stage(
         manifest_sha256: Some("direct-gguf:1:model.gguf".to_string()),
         source_model_path: Some("/model.gguf".to_string()),
         source_model_sha256: None,
-        split_certification: Some("certified".to_string()),
         source_model_bytes: Some(1),
         materialized_path: None,
         materialized_pinned: false,
@@ -504,7 +506,6 @@ stop = ["END"]
         projector_path: Some("/models/fallback-mmproj.gguf".to_string()),
         ctx_size: 8192,
         compact_meta: &compact_meta,
-        split_certification: skippy::SplitCertificationAdmission::Certified,
         capacity_budget_bytes: Some(6_000_000_000),
         pinned_gpu: None,
         device_override: None,
@@ -645,7 +646,6 @@ async fn split_stage_load_guards_publisher_kv_default_with_planned_metadata() {
         projector_path: None,
         ctx_size: 4096,
         compact_meta: &incompatible_meta,
-        split_certification: skippy::SplitCertificationAdmission::Certified,
         capacity_budget_bytes: None,
         pinned_gpu: None,
         device_override: None,
@@ -754,7 +754,6 @@ async fn split_load_of_a_paired_native_mtp_target_keeps_native_mtp() {
         projector_path: None,
         ctx_size: 4096,
         compact_meta: &compact_meta,
-        split_certification: skippy::SplitCertificationAdmission::Certified,
         capacity_budget_bytes: None,
         pinned_gpu: None,
         device_override: None,
@@ -829,7 +828,6 @@ fn split_dflash_spec<'a>(
         projector_path: None,
         ctx_size: 4096,
         compact_meta,
-        split_certification: skippy::SplitCertificationAdmission::Certified,
         capacity_budget_bytes: None,
         pinned_gpu: None,
         device_override: None,
@@ -995,7 +993,6 @@ async fn split_load_of_a_cataloged_target_serves_its_default_dflash_draft() {
         projector_path: None,
         ctx_size: 4096,
         compact_meta: &compact_meta,
-        split_certification: skippy::SplitCertificationAdmission::Certified,
         capacity_budget_bytes: None,
         pinned_gpu: None,
         device_override: None,
@@ -1080,6 +1077,7 @@ max_tokens = 222
     .expect("test mesh config should parse");
     let model_bytes = fs::metadata(&model_path).unwrap().len();
     let spec = LocalOpenAiModelStartSpec {
+        receipts_signing_key: None,
         live_request_defaults: std::sync::Arc::new(
             crate::runtime::live_request_defaults::LiveRequestDefaults::new(),
         ),
@@ -1092,6 +1090,7 @@ max_tokens = 222
         pinned_gpu: None,
         device_override: Some("CPU".to_string()),
         capacity_budget_bytes: node.vram_bytes(),
+        unified_memory: false,
         cache_type_k_override: None,
         cache_type_v_override: None,
         n_batch_override: None,
@@ -1133,6 +1132,7 @@ max_tokens = 222
     write_fake_gguf_model(&cli_model_path);
     let cli_model_bytes = fs::metadata(&cli_model_path).unwrap().len();
     let cli_spec = LocalOpenAiModelStartSpec {
+        receipts_signing_key: None,
         live_request_defaults: std::sync::Arc::new(
             crate::runtime::live_request_defaults::LiveRequestDefaults::new(),
         ),
@@ -1145,6 +1145,7 @@ max_tokens = 222
         pinned_gpu: None,
         device_override: None,
         capacity_budget_bytes: node.vram_bytes(),
+        unified_memory: false,
         cache_type_k_override: None,
         cache_type_v_override: None,
         n_batch_override: None,
@@ -1181,6 +1182,7 @@ max_tokens = 222
 fn runtime_verified_served_model_descriptor_preserves_identity_and_updates_capabilities() {
     let existing = mesh::ServedModelDescriptor {
         requires: Vec::new(),
+        receipts: false,
         identity: mesh::ServedModelIdentity {
             model_name: "Qwen3VL-2B-Instruct-Q4_K_M".into(),
             is_primary: false,
@@ -1287,7 +1289,6 @@ pub(super) fn test_stage_status_from_load(
         manifest_sha256: Some(load.manifest_sha256.clone()),
         source_model_path: load.model_path.clone(),
         source_model_sha256: None,
-        split_certification: load.split_certification.clone(),
         source_model_bytes: load.source_model_bytes,
         materialized_path: None,
         materialized_pinned: false,
@@ -1321,6 +1322,8 @@ pub(super) fn test_stage_status_from_load(
         dflash_target_layers: None,
         dflash_context_window: None,
         dflash_feature_encodings: Vec::new(),
+        issues_receipts: false,
+        receipts_keep_recurrent_state: None,
     }
 }
 
@@ -1346,7 +1349,6 @@ pub(super) fn test_stage_status_from_stop(
         manifest_sha256: None,
         source_model_path: None,
         source_model_sha256: None,
-        split_certification: None,
         source_model_bytes: None,
         materialized_path: None,
         materialized_pinned: false,
@@ -1380,6 +1382,8 @@ pub(super) fn test_stage_status_from_stop(
         dflash_target_layers: None,
         dflash_context_window: None,
         dflash_feature_encodings: Vec::new(),
+        issues_receipts: false,
+        receipts_keep_recurrent_state: None,
     }
 }
 

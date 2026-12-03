@@ -1,7 +1,9 @@
 mod built_in_schema;
 mod multimodal;
+mod network;
 mod private;
 mod profile;
+mod receipts;
 mod request_tiers;
 mod runtime;
 mod schema_types;
@@ -14,7 +16,9 @@ pub use built_in_schema::{
 };
 pub use multimodal::MultimodalConfig;
 pub(crate) use multimodal::merge_multimodal;
+pub use network::{DnsFallbackMode, NetworkConfig};
 pub use private::{PrivateConfig, is_node_id};
+pub use receipts::{DEFAULT_AUDIT_THREADS, MAX_AUDIT_THREADS, ReceiptsConfig};
 pub use request_tiers::{RequestTierName, RequestTiersConfig};
 pub use runtime::{
     ActivityAdvertisement, ActivityResponse, DEFAULT_DRAIN_TIMEOUT_MAX_SECS,
@@ -58,6 +62,8 @@ pub struct MeshConfig {
     #[serde(default)]
     pub updates: UpdatesConfig,
     #[serde(default)]
+    pub network: NetworkConfig,
+    #[serde(default)]
     pub logging: LoggingConfig,
     #[serde(default)]
     pub defaults: Option<ModelConfigDefaults>,
@@ -67,6 +73,8 @@ pub struct MeshConfig {
     pub models: Vec<ModelConfigEntry>,
     #[serde(rename = "plugin", default)]
     pub plugins: Vec<PluginConfigEntry>,
+    #[serde(default, skip_serializing_if = "ReceiptsConfig::is_default")]
+    pub receipts: ReceiptsConfig,
     #[serde(flatten, default)]
     pub extra: BTreeMap<String, toml::Value>,
 }
@@ -563,10 +571,10 @@ pub struct HardwareConfig {
     pub control_vectors: Vec<String>,
     #[serde(default)]
     pub check_tensors: Option<bool>,
-    /// Tensor type policy applied while opening a SafeTensors checkpoint.
+    /// Rejected by validation: Skippy serves GGUF only.
     #[serde(default)]
     pub checkpoint_quantization: Option<String>,
-    /// Importance matrix used by low-bit SafeTensors checkpoint quantization.
+    /// Rejected by validation: Skippy serves GGUF only.
     #[serde(default)]
     pub checkpoint_imatrix: Option<String>,
     #[serde(default)]
@@ -1244,6 +1252,8 @@ struct RawMeshConfig {
     #[serde(default)]
     updates: UpdatesConfig,
     #[serde(default)]
+    network: NetworkConfig,
+    #[serde(default)]
     logging: LoggingConfig,
     #[serde(default)]
     defaults: Option<ModelConfigDefaults>,
@@ -1253,6 +1263,8 @@ struct RawMeshConfig {
     models: Vec<ModelConfigEntry>,
     #[serde(rename = "plugin", default)]
     plugins: Vec<PluginConfigEntry>,
+    #[serde(default)]
+    receipts: ReceiptsConfig,
     #[serde(flatten, default)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -1370,11 +1382,13 @@ impl<'de> Deserialize<'de> for MeshConfig {
             telemetry: raw.telemetry,
             analytics: raw.analytics,
             updates: raw.updates,
+            network: raw.network,
             logging: raw.logging,
             defaults: raw.defaults,
             runtime: raw.runtime,
             models: raw.models,
             plugins: raw.plugins,
+            receipts: raw.receipts,
             extra: raw.extra,
         })
     }
@@ -1870,9 +1884,6 @@ pub struct PluginConfigEntry {
     pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
-    /// Optional URL passed to the plugin as `MESH_LLM_PLUGIN_URL`.
-    #[serde(default)]
-    pub url: Option<String>,
     /// Upstream models this plugin's inference endpoints may expose. Unset
     /// exposes every model the endpoint lists; models left out are neither
     /// advertised nor routed to the endpoint.

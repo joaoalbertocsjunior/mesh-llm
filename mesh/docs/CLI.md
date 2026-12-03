@@ -43,7 +43,6 @@ mesh-llm serve --auto
 
 ```bash
 mesh-llm models search gemma --gguf
-mesh-llm models search smoll --mlx
 ```
 
 5. Inspect a model before downloading:
@@ -115,7 +114,7 @@ Switches:
 - `--verbose`: print detailed service paths, commands, log locations, and setup status.
 
 On Windows, the background service is a per-user scheduled task that starts at
-logon without elevation; see [Installing on Windows](../website/src/docs/pages/installing-windows.md).
+logon without elevation; see [Installing on Windows](../docs-site/content/getting-started/installing-windows.mdx).
 
 ### `uninstall`
 
@@ -214,7 +213,8 @@ Switches:
 - `--owner-key <OWNER_KEY>`: keystore used to attest this runtime node.
 - `--owner-required`: fail startup if owner attestation cannot be loaded.
 - `--node-label <NODE_LABEL>`: attach a human label to this runtime node certificate.
-- `--trust-policy <TRUST_POLICY>`: override peer ownership trust policy.
+- `--trust-policy <TRUST_POLICY>`: override the trust policy stored in the
+  trust store (set with `auth trust policy`; `off` when unset).
 - `--trust-owner <TRUST_OWNER>`: add trusted owner IDs on top of the local trust store.
 - `--mesh-guardrails <MODE>`: server-side mesh guardrail mode for hosted
   Skippy backends (`disabled`, `metrics`, or `enforce`; default `disabled`).
@@ -309,20 +309,19 @@ pinned stage artifacts.
 
 ### `models search`
 
-Use this to find something you can actually download and run (GGUF or MLX).
+Use this to find something you can actually download and run. Search returns GGUF models only.
 
 Usage:
 
 ```bash
 mesh-llm models search gemma --gguf
-mesh-llm models search smoll --mlx --limit 5
+mesh-llm models search smoll --limit 5
 mesh-llm models search qwen --catalog
 ```
 
 Switches:
 
-- `--gguf`: GGUF-only search (default).
-- `--mlx`: MLX-only search.
+- `--gguf`: GGUF search. This is the only artifact type, so the flag is optional.
 - `--catalog`: search only built-in catalog.
 - `--limit <LIMIT>`: max results (default `20`).
 - `--json`: machine-readable output.
@@ -335,7 +334,6 @@ Usage:
 
 ```bash
 mesh-llm models show unsloth/gemma-4-31B-it-GGUF:UD-Q4_K_XL
-mesh-llm models show mlx-community/SmolLM-135M-8bit
 ```
 
 Switches:
@@ -350,7 +348,6 @@ Usage:
 
 ```bash
 mesh-llm models download unsloth/gemma-4-31B-it-GGUF:UD-Q4_K_XL
-mesh-llm models download mlx-community/SmolLM-135M-8bit
 ```
 
 Switches:
@@ -388,7 +385,7 @@ Switches:
 - `--model-id <MODEL_ID>`: OpenAI-facing package model id.
 - `--flavor <FLAVOR>`: package flavor, default `auto`.
 - `--timeout <DURATION>`: HF Jobs timeout, default `1h` unless size estimates raise it.
-- `--mesh-llm-ref <REF>`: mesh-llm git ref used inside the job, default `main`.
+- `--skippy-ref <REF>`: Skippy git ref used inside the job, default `main`. `--mesh-llm-ref` is accepted as the old name on `model-prepare`.
 - `--dry-run`: print the resolved plan, selected hardware, timeout, and maximum cost without side effects.
 - `--confirm`: submit the job.
 - `--follow`: wait for submitted job progress.
@@ -492,7 +489,7 @@ Use this to inspect the embedded release attestation on the packaged `mesh-llm` 
 Usage:
 
 ```bash
-cargo run -p xtask -- release-attestation inspect --binary /path/to/mesh-bundle/mesh-llm --public-key-file /path/to/release-signing-public-key.json
+cargo run -p mesh-llm-release-attestation -- inspect --binary /path/to/mesh-bundle/mesh-llm --public-key-file /path/to/release-signing-public-key.json
 ```
 
 Switches:
@@ -517,7 +514,7 @@ Use this to inspect local GPU identity and capacity, including per-device VRAM, 
 
 With a dynamically loaded native runtime (`dynamic-native-runtime` is a default feature of `mesh-llm`, so default Linux and macOS release binaries behave the same as Windows), `gpus` first loads the runtime `serve` would select, from bundled and installed runtimes only (it never downloads one), so devices, stable IDs and memory are the ones the node uses. The `download` command and the `models` subcommands that report or resolve a local fit (`search`, `show`, `download`) do the same before sizing models; the other `models` subcommands skip the load. Loading the runtime costs a few seconds (about five with a Vulkan runtime on a laptop; unmeasured with CUDA). When no runtime can be loaded, `gpus` falls back to what the operating system reports and says so on stderr; that fallback can miss memory the runtime does use, such as the shared memory of an integrated GPU.
 
-After the per-device lines, `gpus` prints what this host would advertise to a mesh and where each byte went: the enumerated device memory, the driver reserve, a platform reserve on unified-memory hosts, the configured safety margin (`defaults.hardware.safety_margin_gb`, or the built-in 2 GB when unset), and the share left for mesh placement. On a host with accelerator memory the local fit plans on that memory only, unless `gpu.host_ram_offload = true` lets it also count system RAM; `gpus` then lists the RAM-backed budget, and otherwise says what the setting would add. Either way that budget feeds the local fit only and is never advertised as accelerator capacity. A CPU-only host keeps its RAM-backed budget regardless. `--json` carries the same figures under `advertised_memory`, with `host_ram_offload` stating the setting. A `serve --max-vram` ceiling is not applied here, so the usable share shown is the uncapped one.
+On an integrated GPU outside Metal, the device memory shown is already capped at its dedicated memory plus the RAM free when the node starts, so it moves with what other programs use at that moment. After the per-device lines, `gpus` prints what this host would advertise to a mesh and where each byte went: the enumerated device memory, the driver reserve, a platform reserve on unified-memory hosts, the configured safety margin (`defaults.hardware.safety_margin_gb`, or the built-in 2 GB when unset), and the share left for mesh placement. On a host with accelerator memory the local fit plans on that memory only, unless `gpu.host_ram_offload = true` lets it also count system RAM; `gpus` then lists the RAM-backed budget, and otherwise says what the setting would add. Either way that budget feeds the local fit only and is never advertised as accelerator capacity. A CPU-only host keeps its RAM-backed budget regardless. `--json` carries the same figures under `advertised_memory`, with `host_ram_offload` stating the setting. A `serve --max-vram` ceiling is not applied here, so the usable share shown is the uncapped one.
 
 ### `benchmark tune`
 
@@ -601,6 +598,7 @@ Use this to inspect model status from a running local runtime.
 Switches:
 
 - `--port <PORT>`: target management/API port (default `3131`).
+- `--json`: print the node's `/api/runtime` and `/api/runtime/processes` payloads as JSON, verbatim under `{"runtime": ..., "processes": ...}`.
 
 ### `private`
 
@@ -666,7 +664,7 @@ mesh-llm runtime load-model --endpoint '<control-endpoint>' --model Qwen3-8B-Q4_
 
 Switches:
 
-- `--endpoint <TOKEN>`: explicit owner-control endpoint token (required).
+- `--endpoint <TOKEN>` targets one owner-control endpoint. Use `--fleet` to target eligible peers in the current mesh.
 - `--model <REF>`: canonical model reference (required).
 - `--profile <NAME>`: optional runtime profile.
 - `--port <PORT>`: local management/API port (default `3131`).
@@ -728,6 +726,25 @@ Specify exactly one of `--model <REF>` or `--instance-id <ID>`. The endpoint,
 port, and JSON switches are the same as `runtime load-model`.
 
 ### Owner lifecycle command semantics
+
+All four commands support `--fleet`. Repeat `--role Worker` or
+`--role Host` to select roles and `--node <id-prefix>` to select node IDs.
+Add `--dry-run` to preview the matches before sending lifecycle requests.
+Fleet mode uses `POST /api/runtime/control/fleet` on the local management API
+and reports each peer's result. A failed target makes the CLI exit with an
+error after it prints the results.
+
+If the local host uses a custom owner keystore, set
+`MESH_LLM_OWNER_CONTROL_TOKEN_FILE` to its owner-only
+`owner-control-token-v2` file before running the CLI.
+
+```bash
+mesh-llm runtime ensure-model --fleet --role Host --model Qwen3-8B-Q4_K_M --dry-run
+```
+
+`mesh-llm runtime policy set` signs for the local node's current mesh ID.
+The node needs a known mesh ID before you can set policy. Pre-signed policy
+payloads must carry the target mesh ID as well.
 
 All four owner lifecycle commands share these properties:
 
@@ -865,11 +882,16 @@ alias for scripts that used the older singular spelling.
 
 Subcommands:
 
-- `plugins install <REFERENCE>`: install from a catalog name, GitHub
-  `owner/repository`, or GitHub URL.
+- `plugins install <REFERENCE>...`: install one or more plugins from catalog
+  names, GitHub `owner/repository` references, or GitHub URLs. References are
+  installed in the order given; the command stops at the first failure and
+  keeps the installs of other plugins that already succeeded. Two references
+  to the same plugin share one install directory and metadata record, so the
+  later reference replaces the earlier version. To install plugins together,
+  list them in one command: `mesh-llm plugins install <NAME> <NAME>`.
 - `plugins install --archive <PATH> --name <NAME> [--version <VERSION>]`:
   install a local `.tar.gz` or `.zip` release archive. `--name` is required;
-  `--version` defaults to `dev`. These flags conflict with `<REFERENCE>`.
+  `--version` defaults to `dev`. These flags conflict with `<REFERENCE>...`.
 - `plugins update <NAME>`: install the latest compatible release for an
   installed plugin.
 - `plugins enable <NAME>`: mark an installed plugin runnable by mesh-llm.
@@ -948,15 +970,7 @@ mesh-llm models show https://huggingface.co/unsloth/gemma-4-31B-it-GGUF
 ```bash
 mesh-llm models show unsloth/gemma-4-31B-it-GGUF:UD-Q4_K_XL@main
 mesh-llm models show unsloth/gemma-4-31B-it-GGUF:UD-Q4_K_XL@<commit-sha>
-mesh-llm models show mlx-community/SmolLM-135M-8bit@<commit-sha>
 mesh-llm models show https://huggingface.co/unsloth/gemma-4-31B-it-GGUF/tree/main
-```
-
-For MLX, use repo shorthand (not `/model`):
-
-```bash
-mesh-llm models show mlx-community/SmolLM-135M-8bit
-mesh-llm models download mlx-community/SmolLM-135M-8bit
 ```
 
 5. Skippy layer package ref:
@@ -981,16 +995,28 @@ GGUF behavior:
 
 1. GGUF search uses Hub `gguf` pre-filter.
 2. Excludes sidecars like `mmproj*.gguf`.
-3. Split GGUF uses first shard (`-00001-of-...`) for selection/display.
+3. Split GGUF uses first shard (`-00001-of-...`) for selection/display, and is selected only when every shard is listed in the repository.
 4. `repo` with no selector uses fit-aware ranking against local VRAM.
 5. `repo:SELECTOR` resolves exact quant/variant.
 
-MLX behavior:
+SafeTensors and MLX repositories are not served; see
+[Migrating from SafeTensors and MLX serving](#migrating-from-safetensors-and-mlx-serving).
 
-1. MLX search uses Hub `mlx` pre-filter.
-2. Model must include weight files (`model.safetensors` or split first shard).
-3. `model.safetensors.index.json` by itself is not treated as a model artifact.
-4. Display reference stays repo shorthand.
+## Migrating from SafeTensors and MLX serving
+
+MeshLLM serves GGUF models only.
+
+- `mesh-llm serve --quant`, `--checkpoint-quantization` and
+  `--checkpoint-imatrix` are removed. Convert the checkpoint to GGUF ahead of
+  time, or pick a published GGUF such as `org/repo:Q4_K_M`.
+- A SafeTensors or MLX ref (`org/repo/model.safetensors`, an MLX repo with no
+  GGUF) is refused with a message asking for a GGUF.
+- A repository that holds both formats resolves to its GGUF.
+- `mesh-llm models search --mlx` and the `artifact=mlx` search filter are
+  removed.
+- `hardware.checkpoint_quantization` and `hardware.checkpoint_imatrix` do
+  nothing; `mesh-llm config validate` rejects them. Remove them from
+  `config.toml`.
 
 ## Machine-readable output (`--json`)
 
@@ -999,8 +1025,8 @@ All `models` subcommands support `--json`.
 Examples:
 
 ```bash
-mesh-llm models search smoll --mlx --limit 1 --json | jq .
-mesh-llm models show mlx-community/SmolLM-135M-8bit --json | jq .
+mesh-llm models search smoll --limit 1 --json | jq .
+mesh-llm models show unsloth/gemma-4-31B-it-GGUF:UD-Q4_K_XL --json | jq .
 mesh-llm models download Qwen3-0.6B-Q4_K_M --json | jq .
 mesh-llm models installed --json | jq .
 mesh-llm models recommended --json | jq .

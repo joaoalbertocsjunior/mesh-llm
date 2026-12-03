@@ -118,6 +118,8 @@ pub struct PeerAnnouncement {
     pub direct_admission_proof: Option<DirectNodeAdmissionProof>,
     pub artifact_transfer_supported: bool,
     pub stage_protocol_generation_supported: bool,
+    /// Complete V17 bundle retained for unsigned gossip relays.
+    pub stage_protocol_v17_supported: bool,
     pub stage_status_list_supported: bool,
     pub local_gguf_content_id_supported: bool,
     pub decode_batch_policy_supported: bool,
@@ -136,6 +138,10 @@ pub struct PeerAnnouncement {
     pub inference_admission_state: Option<proto_node::InferenceAdmissionState>,
     /// Optional self-reported log head; carried opaquely and never verified here.
     pub claimed_log_head: Option<ClaimedLogHead>,
+    /// Cumulative completion tokens since last restart (from gossip).
+    pub cumulative_completion_tokens: Option<u64>,
+    /// Cumulative prompt tokens since last restart (from gossip).
+    pub cumulative_prompt_tokens: Option<u64>,
 }
 
 /// A peer's latest self-reported claim about the head of its append-only log
@@ -375,6 +381,8 @@ pub struct PeerInfo {
     pub release_attestation_summary: ReleaseAttestationSummary,
     pub artifact_transfer_supported: bool,
     pub stage_protocol_generation_supported: bool,
+    /// Complete V17 bundle retained for unsigned gossip relays.
+    pub stage_protocol_v17_supported: bool,
     pub stage_status_list_supported: bool,
     pub local_gguf_content_id_supported: bool,
     pub decode_batch_policy_supported: bool,
@@ -383,6 +391,10 @@ pub struct PeerInfo {
     pub persistent_lane_marker_supported: bool,
     pub refuses_peer_model_downloads: bool,
     pub advertised_model_throughput: Vec<ModelThroughputHint>,
+    /// Cumulative completion tokens since last restart (from gossip).
+    pub cumulative_completion_tokens: Option<u64>,
+    /// Cumulative prompt tokens since last restart (from gossip).
+    pub cumulative_prompt_tokens: Option<u64>,
     pub cache_affinity: Option<mesh_llm_routing::cache_inventory::CacheAffinityAdvertisement>,
     /// Most recent direct RTT sample for display purposes (refreshed periodically).
     pub display_rtt: Option<DirectLatencyObservation>,
@@ -444,6 +456,7 @@ impl PeerInfo {
             ),
             artifact_transfer_supported: ann.artifact_transfer_supported,
             stage_protocol_generation_supported: ann.stage_protocol_generation_supported,
+            stage_protocol_v17_supported: ann.stage_protocol_v17_supported,
             stage_status_list_supported: ann.stage_status_list_supported,
             local_gguf_content_id_supported: ann.local_gguf_content_id_supported,
             decode_batch_policy_supported: ann.decode_batch_policy_supported,
@@ -452,6 +465,8 @@ impl PeerInfo {
             persistent_lane_marker_supported: ann.persistent_lane_marker_supported,
             refuses_peer_model_downloads: ann.refuses_peer_model_downloads,
             advertised_model_throughput: ann.advertised_model_throughput.clone(),
+            cumulative_completion_tokens: ann.cumulative_completion_tokens,
+            cumulative_prompt_tokens: ann.cumulative_prompt_tokens,
             cache_affinity: ann.cache_affinity.clone(),
             display_rtt: None,
             selected_path: None,

@@ -460,6 +460,7 @@ pub(crate) mod tests {
             hosted_models: vec![],
             draft_name: None,
             api_port: 3131,
+            api_listen_all: false,
             my_vram_gb: 25.769803776,
             model_size_gb: 12.5,
             peers: vec![],
@@ -558,6 +559,7 @@ pub(crate) mod tests {
             release_attestation_summary: ReleaseAttestationSummary::default(),
             artifact_transfer_supported: false,
             stage_protocol_generation_supported: false,
+            stage_protocol_v17_supported: false,
             stage_status_list_supported: false,
             local_gguf_content_id_supported: false,
             decode_batch_policy_supported: false,
@@ -566,6 +568,8 @@ pub(crate) mod tests {
             persistent_lane_marker_supported: false,
             refuses_peer_model_downloads: false,
             advertised_model_throughput: vec![],
+            cumulative_completion_tokens: None,
+            cumulative_prompt_tokens: None,
             cache_affinity: None,
             display_rtt: None,
             selected_path: None,
@@ -702,6 +706,7 @@ pub(crate) mod tests {
             },
             artifact_transfer_supported: false,
             stage_protocol_generation_supported: false,
+            stage_protocol_v17_supported: false,
             stage_status_list_supported: false,
             local_gguf_content_id_supported: false,
             decode_batch_policy_supported: false,
@@ -710,6 +715,8 @@ pub(crate) mod tests {
             persistent_lane_marker_supported: false,
             refuses_peer_model_downloads: false,
             advertised_model_throughput: vec![],
+            cumulative_completion_tokens: None,
+            cumulative_prompt_tokens: None,
             cache_affinity: None,
             display_rtt: None,
             selected_path: None,
@@ -829,6 +836,8 @@ pub(crate) mod tests {
             requested_models: vec![],
             explicit_model_interests: vec![],
             last_seen: std::time::Instant::now(),
+            cumulative_completion_tokens: None,
+            cumulative_prompt_tokens: None,
             last_mentioned: std::time::Instant::now(),
             version: Some("0.70.0".into()),
             gpu_name: None,
@@ -849,6 +858,7 @@ pub(crate) mod tests {
             release_attestation_summary: ReleaseAttestationSummary::default(),
             artifact_transfer_supported: false,
             stage_protocol_generation_supported: false,
+            stage_protocol_v17_supported: false,
             stage_status_list_supported: false,
             local_gguf_content_id_supported: false,
             decode_batch_policy_supported: false,
@@ -1012,6 +1022,7 @@ pub(crate) mod tests {
         let legacy_model = "Legacy-Model".to_string();
         let descriptor_with_metadata = crate::mesh::ServedModelDescriptor {
             requires: Vec::new(),
+            receipts: false,
             identity: crate::mesh::ServedModelIdentity {
                 model_name: gossiped_model.clone(),
                 ..Default::default()
@@ -1027,6 +1038,7 @@ pub(crate) mod tests {
         };
         let descriptor_without_metadata = crate::mesh::ServedModelDescriptor {
             requires: Vec::new(),
+            receipts: false,
             identity: crate::mesh::ServedModelIdentity {
                 model_name: legacy_model.clone(),
                 ..Default::default()
@@ -1087,6 +1099,7 @@ pub(crate) mod tests {
         let legacy_model = "Legacy-Model".to_string();
 
         let descriptor = |model_name: &str, workload_class| crate::mesh::ServedModelDescriptor {
+            receipts: false,
             identity: crate::mesh::ServedModelIdentity {
                 model_name: model_name.to_string(),
                 ..Default::default()
@@ -1121,6 +1134,7 @@ pub(crate) mod tests {
                 MeshCatalogEntry {
                     model_name: legacy_model.clone(),
                     descriptor: Some(crate::mesh::ServedModelDescriptor {
+                        receipts: false,
                         identity: crate::mesh::ServedModelIdentity {
                             model_name: legacy_model.clone(),
                             ..Default::default()
@@ -1174,6 +1188,7 @@ pub(crate) mod tests {
         let model_name = "Shared-Model".to_string();
         let descriptor = crate::mesh::ServedModelDescriptor {
             requires: Vec::new(),
+            receipts: false,
             identity: crate::mesh::ServedModelIdentity {
                 model_name: model_name.clone(),
                 ..Default::default()
@@ -1313,6 +1328,7 @@ pub(crate) mod tests {
         let model_name = "Qwen3VL-2B-Instruct-Q4_K_M".to_string();
         let descriptor = crate::mesh::ServedModelDescriptor {
             requires: Vec::new(),
+            receipts: false,
             identity: crate::mesh::ServedModelIdentity {
                 model_name: model_name.clone(),
                 source_kind: crate::mesh::ModelSourceKind::LocalGguf,
@@ -1364,6 +1380,7 @@ pub(crate) mod tests {
         let model_name = "Qwen3VL-2B-Instruct-Q4_K_M".to_string();
         let descriptor = crate::mesh::ServedModelDescriptor {
             requires: Vec::new(),
+            receipts: false,
             identity: crate::mesh::ServedModelIdentity {
                 model_name: model_name.clone(),
                 source_kind: crate::mesh::ModelSourceKind::LocalGguf,
@@ -1414,6 +1431,7 @@ pub(crate) mod tests {
         let model_name = "Qwen3VL-2B-Instruct-Q4_K_M".to_string();
         let descriptor = crate::mesh::ServedModelDescriptor {
             requires: Vec::new(),
+            receipts: false,
             identity: crate::mesh::ServedModelIdentity {
                 model_name: model_name.clone(),
                 source_kind: crate::mesh::ModelSourceKind::LocalGguf,
@@ -1904,6 +1922,7 @@ pub(crate) mod tests {
                 request_id: mesh_llm_events::logging::identifiers::RequestId::default(),
                 response_adapter: ResponseAdapter::None,
                 route_observer: crate::logging::OpenAiRouteObserver::default(),
+                trust: crate::network::request_trust::RequestTrust::UNRESTRICTED,
             },
         )
         .await;

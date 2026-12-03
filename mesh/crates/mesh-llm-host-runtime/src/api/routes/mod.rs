@@ -99,6 +99,8 @@ pub(super) const DISPATCH_REQUEST: DispatchRequestFn =
                 | ("GET", "/api/runtime/control/owner-control-token")
                 | ("GET", "/api/runtime/intents")
                 | ("GET", "/api/runtime/activity")
+                | ("GET", "/api/runtime/fleet/metrics")
+                | ("GET", "/api/runtime/control/mesh-policy")
                 | ("POST", "/api/runtime/control/get-config")
                 | ("POST", "/api/runtime/control/scan-refresh")
                 | ("POST", "/api/runtime/control/refresh-inventory")
@@ -112,7 +114,10 @@ pub(super) const DISPATCH_REQUEST: DispatchRequestFn =
                 | ("POST", "/api/runtime/mesh-guardrails")
                 | ("POST", "/api/runtime/models")
                 | ("POST", "/api/runtime/kv-cache/prune")
+                | ("POST", "/api/runtime/control/fleet")
+                | ("POST", "/api/runtime/control/mesh-policy")
                 | ("DELETE", "/api/runtime/kv-cache")
+                | ("DELETE", "/api/runtime/control/mesh-policy")
                 | ("PUT", "/api/runtime/activity/override")
                 | ("DELETE", "/api/runtime/activity/override")
                 | ("GET", "/api/events") => {
@@ -205,21 +210,7 @@ pub(super) const DISPATCH_REQUEST: DispatchRequestFn =
                     objects::handle(stream, state, method, path_only, body).await?;
                     Ok(true)
                 }
-                (m, p)
-                    if matches!(m, "GET" | "POST" | "OPTIONS")
-                        && chat::is_inference_passthrough(p) =>
-                {
-                    chat::handle(stream, state, method, path_only, raw_request, caller).await?;
-                    Ok(true)
-                }
-                (m, p)
-                    if m != "POST"
-                        && (p.starts_with("/api/chat") || p.starts_with("/api/responses")) =>
-                {
-                    chat::handle(stream, state, method, path_only, raw_request, caller).await?;
-                    Ok(true)
-                }
-                ("POST", p) if p.starts_with("/api/chat") || p.starts_with("/api/responses") => {
+                (_, "/api/chat" | "/api/responses") => {
                     chat::handle(stream, state, method, path_only, raw_request, caller).await?;
                     Ok(true)
                 }

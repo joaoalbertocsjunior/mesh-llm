@@ -47,6 +47,7 @@ fn make_test_peer_info(peer_id: EndpointId) -> PeerInfo {
         release_attestation_summary: crate::ReleaseAttestationSummary::default(),
         artifact_transfer_supported: false,
         stage_protocol_generation_supported: false,
+        stage_protocol_v17_supported: false,
         stage_status_list_supported: false,
         local_gguf_content_id_supported: false,
         decode_batch_policy_supported: false,
@@ -56,6 +57,8 @@ fn make_test_peer_info(peer_id: EndpointId) -> PeerInfo {
         refuses_peer_model_downloads: false,
         owner_summary: OwnershipSummary::default(),
         advertised_model_throughput: vec![],
+        cumulative_completion_tokens: None,
+        cumulative_prompt_tokens: None,
         cache_affinity: None,
         inference_admission_state: None,
 
@@ -242,6 +245,7 @@ async fn external_inference_endpoint_models_are_advertised_in_gossip() -> anyhow
             protocol: None,
             address: "http://127.0.0.1:8000/v1".into(),
             models: vec!["lemonade-small".into()],
+            observe_local_inference: false,
         }])
         .await;
     node.set_plugin_manager(plugin_manager).await;
@@ -1146,5 +1150,35 @@ async fn a_legacy_snapshot_keeps_the_private_list_and_request_tiers() -> Result<
         applied.request_tiers.owners.get(&owner),
         Some(&mesh_llm_config::RequestTierName::Mesh)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_legacy_snapshot_keeps_network_dns_fallback() -> Result<()> {
+    let node = make_test_node(super::NodeRole::Worker).await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[network]\ndns_fallback = \"never\"\n")?;
+    *node.config_state.lock().await = crate::runtime::config_state::ConfigState::load(&path)?;
+
+    let mut applied = crate::plugin::MeshConfig::default();
+    node.restore_unsent_settings(
+        &mut applied,
+        &crate::proto::node::NodeConfigSnapshot::default(),
+    )
+    .await;
+    assert_eq!(
+        applied.network.dns_fallback,
+        Some(mesh_llm_config::DnsFallbackMode::Never)
+    );
+
+    let mut modern_applied = crate::plugin::MeshConfig::default();
+    let modern_snapshot = crate::proto::node::NodeConfigSnapshot {
+        config_toml: Some(String::new()),
+        ..Default::default()
+    };
+    node.restore_unsent_settings(&mut modern_applied, &modern_snapshot)
+        .await;
+    assert_eq!(modern_applied.network.dns_fallback, None);
     Ok(())
 }

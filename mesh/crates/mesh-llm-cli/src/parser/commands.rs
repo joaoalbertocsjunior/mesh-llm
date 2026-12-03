@@ -31,6 +31,17 @@ pub enum TrustPolicy {
     Allowlist,
 }
 
+impl TrustPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::PreferOwned => "prefer-owned",
+            Self::RequireOwned => "require-owned",
+            Self::Allowlist => "allowlist",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum MeshDiscoveryMode {
     #[default]
@@ -191,6 +202,15 @@ pub enum TrustCommand {
     },
     /// Show the current trust store contents.
     List {
+        /// Path to the trust store file.
+        #[arg(long)]
+        trust_store: Option<PathBuf>,
+    },
+    /// Set the trust policy that `serve` uses when `--trust-policy` is not passed.
+    Policy {
+        /// Trust policy to store.
+        #[arg(value_enum)]
+        policy: TrustPolicy,
         /// Path to the trust store file.
         #[arg(long)]
         trust_store: Option<PathBuf>,
@@ -659,6 +679,9 @@ pub enum Command {
         /// Console/API port of the running mesh-llm instance (default: 3131)
         #[arg(long, default_value = "3131")]
         port: u16,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
     /// Discover meshes and optionally auto-join one.
     Discover(DiscoverArgs),
@@ -769,9 +792,74 @@ pub enum Command {
         #[command(subcommand)]
         command: AuthCommand,
     },
+    /// Manage the fleet mesh policy (fleet M2M signed config gossip).
+    #[command(name = "policy", hide = true)]
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
     /// Run a CLI command contributed by a configured plugin.
     #[command(external_subcommand)]
     ExternalPlugin(Vec<OsString>),
+}
+
+/// Fleet mesh-policy commands.
+#[derive(Subcommand, Debug)]
+pub enum PolicyCommand {
+    /// Push a signed mesh policy to the local node.
+    ///
+    /// Auto-sign mode: provide --ensure-models / --drain-models and the node's
+    /// owner keypair is loaded from the default keystore to sign the policy.
+    ///
+    /// Pre-signed mode: provide --payload and --signature (advanced / external signer).
+    Set {
+        /// Models to ensure are serving (comma-separated). Auto-sign mode.
+        #[arg(long, value_delimiter = ',', conflicts_with = "payload")]
+        ensure_models: Vec<String>,
+        /// Models to drain (comma-separated). Auto-sign mode.
+        #[arg(long, value_delimiter = ',', conflicts_with = "payload")]
+        drain_models: Vec<String>,
+        /// How long (in seconds) until the policy expires. Auto-sign mode.
+        #[arg(long, conflicts_with = "payload")]
+        expires_in_secs: Option<u64>,
+        /// Monotonic generation counter for the policy. Auto-sign mode (default: 1).
+        #[arg(long, conflicts_with = "payload")]
+        policy_gen: Option<u32>,
+        /// Base64-encoded signed policy payload bytes. Pre-signed mode.
+        #[arg(long, requires = "signature", conflicts_with_all = ["ensure_models", "drain_models"])]
+        payload: Option<String>,
+        /// Base64-encoded Ed25519 signature over the payload. Pre-signed mode.
+        #[arg(long, requires = "payload")]
+        signature: Option<String>,
+        /// Path to the owner keystore file. Auto-sign mode (defaults to the
+        /// standard keystore location). Respects MESH_LLM_OWNER_PASSPHRASE.
+        #[arg(long, conflicts_with = "payload")]
+        owner_key: Option<std::path::PathBuf>,
+        /// Console/API port of the running mesh-llm instance (default: 3131)
+        #[arg(long, default_value = "3131")]
+        port: u16,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the current mesh policy on the local node.
+    Get {
+        /// Console/API port of the running mesh-llm instance (default: 3131)
+        #[arg(long, default_value = "3131")]
+        port: u16,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the current mesh policy from the local node.
+    Clear {
+        /// Console/API port of the running mesh-llm instance (default: 3131)
+        #[arg(long, default_value = "3131")]
+        port: u16,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Anonymous usage reporting controls.
@@ -1100,46 +1188,6 @@ mod tests {
     }
 
     #[test]
-    fn serve_parses_checkpoint_quantization_overrides() {
-        let normalized = crate::parser::normalize_runtime_surface_args([
-            "mesh-llm",
-            "serve",
-            "--model",
-            "Qwen/Qwen2.5-Coder-7B-Instruct",
-            "--quant",
-            "IQ2_XS",
-            "--checkpoint-imatrix",
-            "/tmp/qwen.imatrix",
-        ]);
-        let cli = Cli::try_parse_from(normalized.normalized).expect("clap parse");
-
-        assert_eq!(
-            cli.serving.checkpoint_quantization.as_deref(),
-            Some("IQ2_XS")
-        );
-        assert_eq!(
-            cli.serving.checkpoint_imatrix,
-            Some(PathBuf::from("/tmp/qwen.imatrix"))
-        );
-    }
-
-    #[test]
-    fn serve_accepts_explicit_checkpoint_quantization_alias() {
-        let normalized = crate::parser::normalize_runtime_surface_args([
-            "mesh-llm",
-            "serve",
-            "--checkpoint-quantization",
-            "Q4_K_M",
-        ]);
-        let cli = Cli::try_parse_from(normalized.normalized).expect("clap parse");
-
-        assert_eq!(
-            cli.serving.checkpoint_quantization.as_deref(),
-            Some("Q4_K_M")
-        );
-    }
-
-    #[test]
     fn serve_parses_standalone_suffix_strategy() {
         let normalized = crate::parser::normalize_runtime_surface_args([
             "mesh-llm",
@@ -1227,6 +1275,32 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn auth_trust_policy_parses_each_policy_by_its_name() {
+        for policy in TrustPolicy::value_variants() {
+            let cli = Cli::parse_from(["mesh-llm", "auth", "trust", "policy", policy.as_str()]);
+            match cli.command.expect("auth command expected") {
+                Command::Auth {
+                    command:
+                        AuthCommand::Trust {
+                            command:
+                                TrustCommand::Policy {
+                                    policy: parsed,
+                                    trust_store,
+                                },
+                        },
+                } => {
+                    assert_eq!(parsed, *policy);
+                    assert_eq!(trust_store, None);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        assert!(Cli::try_parse_from(["mesh-llm", "auth", "trust", "policy"]).is_err());
+        assert!(Cli::try_parse_from(["mesh-llm", "auth", "trust", "policy", "strict"]).is_err());
     }
 
     #[test]
@@ -1701,6 +1775,20 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn status_accepts_the_json_flag() {
+        let cli = Cli::parse_from(["mesh-llm", "status", "--json"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Status { json: true, .. })
+        ));
+        let cli = Cli::parse_from(["mesh-llm", "status"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Status { json: false, .. })
+        ));
     }
 
     #[test]

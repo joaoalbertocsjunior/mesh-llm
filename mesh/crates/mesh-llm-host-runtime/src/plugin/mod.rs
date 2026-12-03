@@ -14,6 +14,7 @@ mod identity_registry;
 mod identity_transport;
 pub(crate) mod inference_routing;
 mod model_assets;
+pub(crate) mod peer_evidence;
 #[cfg(test)]
 pub(crate) mod selected_attempt_test_support;
 pub(crate) use exchange_lifecycle::{ExchangeSession, PhaseResult, request_event};
@@ -88,6 +89,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, mpsc};
 
 pub use self::config::ExternalPluginSpec;
+#[cfg(test)]
+pub(crate) use self::config::HardwareConfig;
 pub use self::config::{
     ConfigEditor, ConfigStore, GpuAssignment, GpuConfig, LocalServingNodeConfig, MeshConfig,
     MeshRequirementsConfig, ModelConfigEditor, ModelConfigEntry, ModelDefaultsEditor,
@@ -96,12 +99,13 @@ pub use self::config::{
     TelemetryConfig, TelemetryMetricsConfig, bundled_cli_plugin_spec, config_path, config_to_toml,
     in_process_builtin_spec, load_config, parse_config_toml, resolve_plugins, validate_config_file,
 };
-pub(crate) use self::config::{HardwareConfig, ModelConfigDefaults, SkippyConfig};
+pub(crate) use self::config::{ModelConfigDefaults, SkippyConfig};
 #[cfg(test)]
 pub(crate) use self::config::{ModelFitConfig, RequestDefaultsConfig, ThroughputConfig};
 pub(crate) use self::config::{
     mesh_requirements_config_from_runtime, mesh_requirements_config_to_runtime,
     mesh_requirements_validation_error, validate_config_diagnostics_with_installed_plugin_schemas,
+    validate_config_diagnostics_with_plugin_command_manifests,
 };
 use self::health::EndpointHealthState;
 #[cfg(test)]
@@ -138,6 +142,7 @@ pub struct PluginManager {
 }
 
 pub(in crate::plugin) struct PluginManagerInner {
+    peer_evidence: peer_evidence::EvidenceRegistry,
     operation_bindings: operation_bindings::BindingRegistry,
     capability_registration: capability_registration::CapabilityRegistration,
     pub(in crate::plugin) identity_registry: Arc<Mutex<identity_registry::PluginIdentityRegistry>>,
@@ -148,6 +153,8 @@ pub(in crate::plugin) struct PluginManagerInner {
     pub(in crate::plugin) plugins: BTreeMap<String, ExternalPlugin>,
     pub(in crate::plugin) inactive: BTreeMap<String, PluginSummary>,
     pub(in crate::plugin) endpoint_health: Arc<Mutex<BTreeMap<String, EndpointHealthState>>>,
+    pub(in crate::plugin) observed_models:
+        Arc<inference_observation::plugin_endpoint::PluginModelReadinessTracker>,
     pub(in crate::plugin) runtime_data: RuntimeDataCollector,
     pub(in crate::plugin) rpc_bridge: Arc<Mutex<Option<Arc<dyn PluginRpcBridge>>>>,
     pub(in crate::plugin) shutting_down: AtomicBool,
@@ -237,8 +244,18 @@ impl PluginManager {
             &in_process,
         )
         .await?;
+        let peer_evidence = match peer_evidence::EvidenceRegistry::from_plugins(&plugins) {
+            Ok(registry) => registry,
+            Err(error) => {
+                for plugin in plugins.values() {
+                    plugin.shutdown().await;
+                }
+                return Err(error);
+            }
+        };
         let manager = Self {
             inner: Arc::new(PluginManagerInner {
+                peer_evidence,
                 operation_bindings,
                 capability_registration: Default::default(),
                 identity_registry: Arc::default(),
@@ -248,6 +265,11 @@ impl PluginManager {
                 plugins,
                 inactive: Self::inactive_plugins(specs, failed_plugins),
                 endpoint_health: Arc::new(Mutex::new(BTreeMap::new())),
+                observed_models: Arc::new(
+                    inference_observation::plugin_endpoint::PluginModelReadinessTracker::new(
+                        inference_observation::hub(),
+                    ),
+                ),
                 runtime_data,
                 rpc_bridge,
                 shutting_down: AtomicBool::new(false),
@@ -269,6 +291,9 @@ impl PluginManager {
             manager.publish_plugin_summary(&summary);
             manager.publish_plugin_manifest(&summary.name, None);
             manager.publish_plugin_providers(&summary.name, Vec::new());
+        }
+        for plugin in manager.inner.plugins.values() {
+            plugin.attach_observed_models(manager.inner.observed_models.clone());
         }
         let plugin_names = manager.inner.plugins.keys().cloned().collect::<Vec<_>>();
         for plugin_name in plugin_names {
@@ -472,12 +497,18 @@ impl PluginManager {
                 operation_bindings: Default::default(),
                 capability_registration: Default::default(),
                 identity_registry: Arc::default(),
+                peer_evidence: Default::default(),
                 exchange_grants: Default::default(),
                 exchange_observations: Arc::default(),
                 exchange_health: Arc::default(),
                 plugins: BTreeMap::new(),
                 inactive: BTreeMap::new(),
                 endpoint_health: Arc::new(Mutex::new(BTreeMap::new())),
+                observed_models: Arc::new(
+                    inference_observation::plugin_endpoint::PluginModelReadinessTracker::new(
+                        inference_observation::hub(),
+                    ),
+                ),
                 runtime_data: RuntimeDataCollector::new(),
                 rpc_bridge: Arc::new(Mutex::new(Some(bridge))),
                 shutting_down: AtomicBool::new(false),
@@ -502,6 +533,7 @@ impl PluginManager {
                 operation_bindings: Default::default(),
                 capability_registration: Default::default(),
                 identity_registry: Arc::default(),
+                peer_evidence: Default::default(),
                 exchange_grants: Default::default(),
                 exchange_observations: Arc::default(),
                 exchange_health: Arc::default(),
@@ -511,6 +543,11 @@ impl PluginManager {
                     .map(|summary| (summary.name.clone(), summary))
                     .collect(),
                 endpoint_health: Arc::new(Mutex::new(BTreeMap::new())),
+                observed_models: Arc::new(
+                    inference_observation::plugin_endpoint::PluginModelReadinessTracker::new(
+                        inference_observation::hub(),
+                    ),
+                ),
                 runtime_data: RuntimeDataCollector::new(),
                 rpc_bridge: Arc::new(Mutex::new(None)),
                 shutting_down: AtomicBool::new(false),
@@ -733,8 +770,10 @@ impl PluginManager {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
         for plugin in self.inner.plugins.values() {
             plugin.shutdown().await;
+            self.inner.peer_evidence.clear_plugin(plugin.name());
         }
         self.inner.endpoint_health.lock().await.clear();
+        self.inner.observed_models.close();
     }
 
     pub async fn endpoints(&self) -> Result<Vec<PluginEndpointSummary>> {
@@ -977,7 +1016,7 @@ impl PluginManager {
     pub(crate) fn begin_tiered_invocation(
         &self,
         plugin_name: &str,
-        tier: skippy_inference_api::InferenceRequestTier,
+        tier: crate::mesh::request_tier::InferenceRequestTier,
     ) -> Option<tiered_invocations::TieredInvocationGuard> {
         self.inner.tiered_invocations.begin(plugin_name, tier)
     }
@@ -986,7 +1025,7 @@ impl PluginManager {
     pub(crate) fn nested_request_tier(
         &self,
         plugin_name: &str,
-    ) -> skippy_inference_api::InferenceRequestTier {
+    ) -> crate::mesh::request_tier::InferenceRequestTier {
         self.inner.tiered_invocations.nested_tier(plugin_name)
     }
 
@@ -1841,6 +1880,10 @@ pub async fn run_plugin_process(name: String, args: Vec<String>) -> Result<()> {
 mod endpoint_models_e2e_tests;
 #[cfg(test)]
 mod inference_observation_e2e_tests;
+#[cfg(test)]
+mod inference_observation_edge_tests;
+#[cfg(test)]
+mod inference_observation_plugin_endpoint_tests;
 #[cfg(test)]
 mod status_contribution_tests;
 #[cfg(test)]

@@ -182,8 +182,6 @@ pub(crate) struct RuntimeStagePayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) source_model_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) split_certification: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) source_model_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) materialized_path: Option<String>,
@@ -351,6 +349,7 @@ pub(crate) struct StatusPayload {
     pub(crate) hosted_models: Vec<String>,
     pub(crate) draft_name: Option<String>,
     pub(crate) api_port: u16,
+    pub(crate) api_listen_all: bool,
     pub(crate) my_vram_gb: f64,
     pub(crate) model_size_gb: f64,
     pub(crate) peers: Vec<PeerPayload>,
@@ -537,6 +536,10 @@ pub(crate) struct PeerPayload {
     pub(crate) hosted_models_known: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub(crate) advertised_model_throughput: Vec<metrics::ModelThroughputHint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cumulative_completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cumulative_prompt_tokens: Option<u64>,
     pub(crate) version: Option<String>,
     pub(crate) rtt_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -844,7 +847,6 @@ pub(crate) fn build_runtime_stage_payloads(
                 manifest_sha256: status.manifest_sha256,
                 source_model_path: status.source_model_path,
                 source_model_sha256: status.source_model_sha256,
-                split_certification: status.split_certification,
                 source_model_bytes: status.source_model_bytes,
                 materialized_bytes: materialized_stage_bytes(status.materialized_path.as_deref()),
                 materialized_path: status.materialized_path,
@@ -983,6 +985,8 @@ mod tests {
             hosted_models: vec![],
             hosted_models_known: false,
             advertised_model_throughput: vec![],
+            cumulative_completion_tokens: None,
+            cumulative_prompt_tokens: None,
             version: Some("0.56.0".to_string()),
             rtt_ms: None,
             latency_ms: None,
@@ -1019,6 +1023,8 @@ mod tests {
             hosted_models: vec![],
             hosted_models_known: false,
             advertised_model_throughput: vec![],
+            cumulative_completion_tokens: None,
+            cumulative_prompt_tokens: None,
             version: None,
             rtt_ms: None,
             latency_ms: None,
@@ -1078,6 +1084,7 @@ mod tests {
             hosted_models: vec![],
             draft_name: None,
             api_port: 3131,
+            api_listen_all: false,
             my_vram_gb: 0.0,
             model_size_gb: 0.0,
             peers: vec![],
@@ -1154,6 +1161,7 @@ mod tests {
             hosted_models: vec!["Qwen".to_string()],
             draft_name: None,
             api_port: 3131,
+            api_listen_all: false,
             my_vram_gb: 24.0,
             model_size_gb: 4.0,
             peers: vec![],
@@ -1223,6 +1231,7 @@ mod tests {
             hosted_models: vec![],
             draft_name: None,
             api_port: 3131,
+            api_listen_all: false,
             my_vram_gb: 0.0,
             model_size_gb: 0.0,
             peers: vec![],
@@ -1301,6 +1310,7 @@ mod tests {
             hosted_models: vec![],
             draft_name: None,
             api_port: 3131,
+            api_listen_all: false,
             my_vram_gb: 0.0,
             model_size_gb: 0.0,
             peers: vec![],
@@ -1353,6 +1363,8 @@ mod tests {
             hosted_models: vec!["Qwen".to_string()],
             hosted_models_known: true,
             advertised_model_throughput: vec![],
+            cumulative_completion_tokens: None,
+            cumulative_prompt_tokens: None,
             version: Some("0.60.2".to_string()),
             rtt_ms: Some(12),
             latency_ms: None,

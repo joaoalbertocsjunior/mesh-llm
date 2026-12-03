@@ -93,7 +93,10 @@ fn requires_owner_control_credential(method: &str, path_only: &str) -> bool {
             | ("POST", "/api/runtime/models")
             | ("POST", "/api/runtime/kv-cache/prune")
             | ("POST", "/api/runtime/mesh-guardrails")
+            | ("POST", "/api/runtime/control/fleet")
+            | ("POST", "/api/runtime/control/mesh-policy")
             | ("DELETE", "/api/runtime/kv-cache")
+            | ("DELETE", "/api/runtime/control/mesh-policy")
     ) || (method == "DELETE"
         && (path_only.starts_with("/api/runtime/models/")
             || path_only.starts_with("/api/runtime/instances/")))
@@ -124,6 +127,8 @@ async fn handle_get(
         }
         "/api/runtime/intents" => handle_get_intents(stream, state).await,
         "/api/runtime/activity" => super::runtime_activity::handle_get(stream, state).await,
+        "/api/runtime/fleet/metrics" => handle_fleet_metrics(stream, state).await,
+        "/api/runtime/control/mesh-policy" => handle_get_mesh_policy(stream, state).await,
         "/api/events" => handle_events(stream, state).await,
         _ => Ok(()),
     }
@@ -159,6 +164,8 @@ async fn handle_post(
         "/api/runtime/mesh-guardrails" => handle_set_mesh_guardrails(stream, state, body).await,
         "/api/runtime/models" => handle_load_model(stream, state, body).await,
         "/api/runtime/kv-cache/prune" => super::kv_cache::handle_prune(stream, body).await,
+        "/api/runtime/control/fleet" => handle_control_fleet(stream, state, body).await,
+        "/api/runtime/control/mesh-policy" => handle_set_mesh_policy(stream, state, body).await,
         _ => Ok(()),
     }
 }
@@ -188,12 +195,35 @@ async fn handle_delete(
             super::runtime_activity::handle_delete(stream, state).await
         }
         "/api/runtime/kv-cache" => super::kv_cache::handle_clear(stream, body).await,
+        "/api/runtime/control/mesh-policy" => handle_control_clear_mesh_policy(stream, state).await,
         p if p.starts_with("/api/runtime/instances/") => {
             handle_unload_instance(stream, state, p).await
         }
         p if p.starts_with("/api/runtime/models/") => handle_unload_model(stream, state, p).await,
         _ => Ok(()),
     }
+}
+
+async fn handle_control_clear_mesh_policy(
+    stream: &mut TcpStream,
+    state: &MeshApi,
+) -> anyhow::Result<()> {
+    if !ensure_loopback_control_caller(stream).await? {
+        return Ok(());
+    }
+    let policy_store = state.policy_store();
+    let state_dir = {
+        let inner = state.inner.lock().await;
+        inner.node.identity_state_dir.clone()
+    };
+    let Some(state_dir) = state_dir.or_else(|| crate::mesh::identity_state_dir().ok()) else {
+        return respond_error(stream, 500, "Fleet policy state directory unavailable").await;
+    };
+    if let Err(error) = policy_store.clear(&state_dir).await {
+        tracing::warn!("fleet policy: clear failed: {error:#}");
+        return respond_error(stream, 500, "Could not clear the saved mesh policy").await;
+    }
+    respond_json(stream, 200, &serde_json::json!({"cleared": true})).await
 }
 
 fn handle_control_bootstrap<'a>(
@@ -299,6 +329,7 @@ struct ControlLifecycleModelRequest {
     model: Option<String>,
     instance_id: Option<String>,
     profile: Option<String>,
+    policy_generation: Option<crate::policy::ModelIntentGeneration>,
 }
 
 #[derive(Clone, Copy)]
@@ -833,11 +864,12 @@ async fn handle_control_lifecycle_model(
     if !ensure_loopback_control_caller(stream).await? {
         return Ok(());
     }
-    let request: ControlLifecycleModelRequest = match serde_json::from_str(body) {
+    let mut request: ControlLifecycleModelRequest = match serde_json::from_str(body) {
         Ok(request) => request,
         Err(_) => return respond_error(stream, 400, "Invalid JSON body").await,
     };
-    let endpoint = request.endpoint.clone();
+    let endpoint = request.endpoint.take();
+    let policy_generation = request.policy_generation.take();
     let target = match validate_control_lifecycle_target(operation, request) {
         Ok(target) => target,
         Err(message) => return respond_error(stream, 400, message).await,
@@ -846,16 +878,32 @@ async fn handle_control_lifecycle_model(
         Ok(endpoint) => endpoint,
         Err(error) => return respond_control_error(stream, error).await,
     };
-    match connect_owner_control_client(state, &endpoint).await {
-        Ok(client) => {
-            let result = invoke_control_lifecycle(&client, operation, target).await;
-            client.close().await;
-            match result {
-                Ok(response) => respond_json(stream, 200, &response).await,
-                Err(error) => respond_control_error(stream, control_error_from_client(error)).await,
-            }
+    let policy_store = state.policy_store();
+    let policy_intent_guard = if let Some(generation) = policy_generation {
+        let mesh_id = state.node().await.mesh_id().await;
+        let Some(guard) = policy_store
+            .guard_model_intent(&generation, mesh_id.as_deref())
+            .await
+        else {
+            return respond_error(stream, 409, "Mesh policy is no longer current").await;
+        };
+        Some(guard)
+    } else {
+        None
+    };
+    let client = match connect_owner_control_client(state, &endpoint).await {
+        Ok(client) => client,
+        Err(error) => {
+            drop(policy_intent_guard);
+            return respond_control_error(stream, error).await;
         }
-        Err(error) => respond_control_error(stream, error).await,
+    };
+    let result = invoke_control_lifecycle(&client, operation, target).await;
+    drop(policy_intent_guard);
+    client.close().await;
+    match result {
+        Ok(response) => respond_json(stream, 200, &response).await,
+        Err(error) => respond_control_error(stream, control_error_from_client(error)).await,
     }
 }
 
@@ -1866,6 +1914,781 @@ async fn handle_get_intents_inner(stream: &mut TcpStream, state: &MeshApi) -> an
         },
     )
     .await
+}
+
+// ─── Fleet control (Phase 1.1) ──────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct FleetControlRequest {
+    command: String,
+    model: Option<String>,
+    instance_id: Option<String>,
+    profile: Option<String>,
+    #[serde(default)]
+    role_filter: Vec<String>,
+    #[serde(default)]
+    node_filter: Vec<String>,
+    #[serde(default)]
+    dry_run: bool,
+    /// Only target peers with at least this many VRAM bytes.
+    min_vram_bytes: Option<u64>,
+    /// Only target peers that advertise this model in available_models.
+    model_available: Option<String>,
+    /// Only target peers that do NOT have this model in serving_models.
+    model_not_serving: Option<String>,
+    /// Only target peers whose semantic version is at least this value.
+    version_min: Option<String>,
+    /// Only target peers whose owner_id matches this value exactly.
+    owner_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct FleetControlResponse {
+    results: Vec<FleetNodeResult>,
+    total: usize,
+    succeeded: usize,
+    failed: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct FleetNodeResult {
+    node_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<String>,
+    success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<LocalControlErrorPayload>,
+    duration_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct FleetDryRunResponse {
+    targets: Vec<FleetDryRunTarget>,
+    total: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct FleetDryRunTarget {
+    node_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<String>,
+}
+
+const FLEET_CONCURRENCY: usize = 32;
+
+/// Resolve a peer's owner-control QUIC endpoint by calling the peer's HTTP
+/// management API. Only Host-role peers advertise an HTTP management port in
+/// their gossip state; for other roles we return an error.
+async fn resolve_peer_control_endpoint(
+    peer: &crate::mesh::PeerInfo,
+    client: &reqwest::Client,
+) -> Result<String, LocalControlErrorPayload> {
+    let http_port = match &peer.role {
+        mesh_llm_membership::NodeRole::Host { http_port } => http_port,
+        _ => {
+            return Err(LocalControlErrorPayload {
+                code: "control_endpoint_not_resolvable".to_string(),
+                message: format!(
+                    "Cannot resolve owner-control endpoint for a {:?} node; \
+                     configure owner_control.advertise_addr on the target",
+                    peer.role,
+                ),
+                legacy_retry_allowed: false,
+                current_revision: None,
+            });
+        }
+    };
+    for transport_addr in &peer.addr.addrs {
+        let ip = match transport_addr {
+            iroh::TransportAddr::Ip(socket) => socket.ip(),
+            _ => continue,
+        };
+        let url = format!("http://{ip}:{http_port}/api/runtime/control-bootstrap");
+        let Ok(resp) = client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let Ok(json) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        if let Some(ep) = json.get("endpoint").and_then(|v| v.as_str()) {
+            return Ok(ep.to_string());
+        }
+    }
+    Err(LocalControlErrorPayload {
+        code: "control_endpoint_not_resolvable".to_string(),
+        message: format!(
+            "No reachable owner-control endpoint found for node {}; \
+             ensure the node is accessible and owner_control.advertise_addr is configured",
+            hex::encode(peer.id.as_bytes()),
+        ),
+        legacy_retry_allowed: false,
+        current_revision: None,
+    })
+}
+
+fn filter_fleet_peers(
+    peers: Vec<crate::mesh::PeerInfo>,
+    request: &FleetControlRequest,
+) -> Result<Vec<crate::mesh::PeerInfo>, &'static str> {
+    if request
+        .node_filter
+        .iter()
+        .any(|prefix| prefix.trim().is_empty())
+    {
+        return Err("fleet node prefixes must not be blank");
+    }
+
+    // Filter peers
+    let mut filtered_peers: Vec<_> = peers
+        .into_iter()
+        .filter(|peer| {
+            let role = match &peer.role {
+                mesh_llm_membership::NodeRole::Worker => "Worker",
+                mesh_llm_membership::NodeRole::Host { .. } => "Host",
+                mesh_llm_membership::NodeRole::Client => return false,
+            };
+            let node_id = hex::encode(peer.id.as_bytes());
+            (request.role_filter.is_empty() || request.role_filter.iter().any(|r| r == role))
+                && (request.node_filter.is_empty()
+                    || request
+                        .node_filter
+                        .iter()
+                        .any(|prefix| node_id.starts_with(prefix)))
+        })
+        .collect();
+
+    // Fine-grained fleet filters
+    if let Some(min_vram) = request.min_vram_bytes {
+        filtered_peers.retain(|p| p.vram_bytes >= min_vram);
+    }
+    if let Some(ref model) = request.model_available {
+        filtered_peers.retain(|p| p.available_models.iter().any(|m| m == model));
+    }
+    if let Some(ref model) = request.model_not_serving {
+        filtered_peers.retain(|p| !p.serving_models.iter().any(|m| m == model));
+    }
+    if let Some(ref version) = request.version_min {
+        let Ok(minimum) = version
+            .trim_start_matches(['v', 'V'])
+            .parse::<semver::Version>()
+        else {
+            return Err("version_min must be a semantic version");
+        };
+        filtered_peers.retain(|p| {
+            p.version.as_deref().is_some_and(|version| {
+                version
+                    .trim_start_matches(['v', 'V'])
+                    .parse::<semver::Version>()
+                    .is_ok_and(|peer| !peer.cmp_precedence(&minimum).is_lt())
+            })
+        });
+    }
+    if let Some(ref owner) = request.owner_id {
+        filtered_peers.retain(|p| p.owner_summary.owner_id.as_deref() == Some(owner.as_str()));
+    }
+
+    Ok(filtered_peers)
+}
+
+async fn handle_control_fleet(
+    stream: &mut TcpStream,
+    state: &MeshApi,
+    body: &str,
+) -> anyhow::Result<()> {
+    if !ensure_loopback_control_caller(stream).await? {
+        return Ok(());
+    }
+    let request: FleetControlRequest = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(_) => return respond_error(stream, 400, "Invalid JSON body").await,
+    };
+    let peers = state.node().await.peers().await;
+    let filtered_peers = match filter_fleet_peers(peers, &request) {
+        Ok(peers) => peers,
+        Err(error) => return respond_error(stream, 400, error).await,
+    };
+
+    // Parse command into lifecycle operation + target
+    let operation = match request.command.as_str() {
+        "load-model" => ControlLifecycleOperation::Load,
+        "unload-model" => ControlLifecycleOperation::Unload,
+        "ensure-model" => ControlLifecycleOperation::Ensure,
+        "drain-model" => ControlLifecycleOperation::Drain,
+        _ => {
+            return respond_error(
+                stream,
+                400,
+                "unknown fleet command; expected load-model, unload-model, ensure-model, or drain-model",
+            )
+            .await;
+        }
+    };
+
+    let lifecycle_request = ControlLifecycleModelRequest {
+        endpoint: None,
+        model: request.model.clone(),
+        instance_id: request.instance_id.clone(),
+        profile: request.profile.clone(),
+        policy_generation: None,
+    };
+    let target = match validate_control_lifecycle_target(operation, lifecycle_request) {
+        Ok(t) => t,
+        Err(msg) => return respond_error(stream, 400, msg).await,
+    };
+
+    if request.dry_run {
+        let targets: Vec<FleetDryRunTarget> = filtered_peers
+            .iter()
+            .map(|peer| FleetDryRunTarget {
+                node_id: hex::encode(peer.id.as_bytes()),
+                hostname: peer.hostname.clone(),
+            })
+            .collect();
+        let total = targets.len();
+        return respond_json(stream, 200, &FleetDryRunResponse { targets, total }).await;
+    }
+
+    // Fan out in parallel with bounded concurrency
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut pending = std::collections::HashMap::new();
+    let mut results: Vec<FleetNodeResult> = Vec::with_capacity(filtered_peers.len());
+    let total = filtered_peers.len();
+
+    // Build a plain-HTTP client for control-bootstrap discovery.
+    // local_http_client_builder is used here because peer management APIs are plain HTTP
+    // (no TLS, no proxy) even when the target is a remote peer on the LAN.
+    let bootstrap_client = match mesh_llm_system::local_http::local_http_client_builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return respond_error(
+                stream,
+                500,
+                &format!("failed to build HTTP client for endpoint discovery: {e}"),
+            )
+            .await;
+        }
+    };
+
+    // Resolve the owner-control endpoint for each peer. For Host nodes this
+    // calls their management API's control-bootstrap route. For Worker nodes
+    // the resolution fails because their HTTP port is not in gossip state.
+    let mut peers_with_endpoints: Vec<(
+        String,
+        Option<String>,
+        Result<String, LocalControlErrorPayload>,
+    )> = Vec::with_capacity(filtered_peers.len());
+    for peer in &filtered_peers {
+        let node_id = hex::encode(peer.id.as_bytes());
+        let hostname = peer.hostname.clone();
+        let endpoint_result = resolve_peer_control_endpoint(peer, &bootstrap_client).await;
+        peers_with_endpoints.push((node_id, hostname, endpoint_result));
+    }
+
+    // We need to pass state's owner key path; clone what we need
+    let owner_key_path = state.owner_key_path().await;
+
+    for (node_id, hostname, endpoint_result) in peers_with_endpoints {
+        let endpoint = match endpoint_result {
+            Ok(ep) => ep,
+            Err(error) => {
+                // Cannot resolve owner-control endpoint; record failure without spawning a task.
+                results.push(FleetNodeResult {
+                    node_id,
+                    hostname,
+                    success: false,
+                    error: Some(error),
+                    duration_ms: 0,
+                });
+                continue;
+            }
+        };
+        let node_id_clone = node_id.clone();
+        let hostname_clone = hostname.clone();
+        let owner_key_path_clone = owner_key_path.clone();
+        // Clone target fields for each task
+        let model = target.model.clone();
+        let instance_id = target.instance_id.clone();
+        let profile = target.profile.clone();
+
+        let task = join_set.spawn(async move {
+            let t0 = std::time::Instant::now();
+            let fleet_target = ControlLifecycleTarget {
+                model,
+                instance_id,
+                profile,
+            };
+            let result = execute_fleet_node_lifecycle(
+                owner_key_path_clone,
+                endpoint,
+                operation,
+                fleet_target,
+            )
+            .await;
+            let duration_ms = t0.elapsed().as_millis() as u64;
+            match result {
+                Ok(_) => FleetNodeResult {
+                    node_id: node_id_clone,
+                    hostname: hostname_clone,
+                    success: true,
+                    error: None,
+                    duration_ms,
+                },
+                Err(error) => FleetNodeResult {
+                    node_id: node_id_clone,
+                    hostname: hostname_clone,
+                    success: false,
+                    error: Some(error),
+                    duration_ms,
+                },
+            }
+        });
+        pending.insert(task.id(), (node_id, hostname));
+
+        // Drain if we hit concurrency limit
+        if pending.len() >= FLEET_CONCURRENCY
+            && let Some(result) = join_set.join_next_with_id().await
+        {
+            results.push(collect_fleet_result(result, &mut pending));
+        }
+    }
+    // Drain remaining
+    while let Some(result) = join_set.join_next_with_id().await {
+        results.push(collect_fleet_result(result, &mut pending));
+    }
+
+    let succeeded = results.iter().filter(|r| r.success).count();
+    let failed = results.iter().filter(|r| !r.success).count();
+    respond_json(
+        stream,
+        200,
+        &FleetControlResponse {
+            results,
+            total,
+            succeeded,
+            failed,
+        },
+    )
+    .await
+}
+
+fn collect_fleet_result(
+    result: Result<(tokio::task::Id, FleetNodeResult), tokio::task::JoinError>,
+    pending: &mut std::collections::HashMap<tokio::task::Id, (String, Option<String>)>,
+) -> FleetNodeResult {
+    match result {
+        Ok((task_id, node)) => {
+            pending.remove(&task_id);
+            node
+        }
+        Err(error) => {
+            let (node_id, hostname) = pending.remove(&error.id()).unwrap_or_default();
+            FleetNodeResult {
+                node_id,
+                hostname,
+                success: false,
+                error: Some(LocalControlErrorPayload {
+                    code: "fleet_task_failed".into(),
+                    message: format!("Fleet control task failed: {error}"),
+                    legacy_retry_allowed: false,
+                    current_revision: None,
+                }),
+                duration_ms: 0,
+            }
+        }
+    }
+}
+
+async fn execute_fleet_node_lifecycle(
+    owner_key_path: Option<std::path::PathBuf>,
+    endpoint: String,
+    operation: ControlLifecycleOperation,
+    target: ControlLifecycleTarget,
+) -> Result<serde_json::Value, LocalControlErrorPayload> {
+    let owner_keypair =
+        load_local_owner_keypair(owner_key_path.as_deref()).map_err(control_error_from_anyhow)?;
+    let client = ClientBuilder::new(owner_keypair, InviteToken("local-control".to_string()))
+        .build()
+        .map_err(|error| control_error_from_anyhow(anyhow::anyhow!(error.to_string())))?;
+    let connection = client
+        .connect_control_plane(ControlPlaneBootstrapOptions::new().with_control_endpoint(&endpoint))
+        .await
+        .map_err(control_error_from_client)?;
+    match connection {
+        ControlPlaneConnection::OwnerControl(owner_client) => {
+            let result = invoke_control_lifecycle(&owner_client, operation, target).await;
+            owner_client.close().await;
+            result.map_err(control_error_from_client)
+        }
+    }
+}
+
+// ─── Fleet metrics (Phase 1.3) ──────────────────────────────────────────────
+
+#[derive(Debug, Serialize)]
+struct FleetMetricsResponse {
+    nodes: Vec<FleetNodeMetrics>,
+    fleet_total_avg_tokens_per_second: f64,
+    fleet_cumulative_completion_tokens: u64,
+    fleet_cumulative_prompt_tokens: u64,
+    model_totals: Vec<FleetModelThroughput>,
+    /// Describes what traffic these counters cover. Currently "http-routed":
+    /// native SDK inference (skippy direct) is not yet wired into this path.
+    token_source: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct FleetNodeMetrics {
+    node_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<String>,
+    role: String,
+    total_avg_tokens_per_second: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cumulative_completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cumulative_prompt_tokens: Option<u64>,
+    models: Vec<FleetModelThroughput>,
+}
+
+#[derive(Debug, Serialize)]
+struct FleetModelThroughput {
+    model: String,
+    avg_tokens_per_second: f64,
+    samples: u64,
+}
+
+async fn handle_fleet_metrics(stream: &mut TcpStream, state: &MeshApi) -> anyhow::Result<()> {
+    if !ensure_loopback_control_caller(stream).await? {
+        return Ok(());
+    }
+    let node = state.node().await;
+    let peers = node.peers().await;
+    let mut fleet_total_tps = 0f64;
+    let mut fleet_cumulative_completion = 0u64;
+    let mut fleet_cumulative_prompt = 0u64;
+    let mut model_aggregate: std::collections::HashMap<String, (f64, u64)> =
+        std::collections::HashMap::new();
+    let mut nodes = Vec::with_capacity(peers.len() + 1);
+
+    for peer in &peers {
+        let role_str = match &peer.role {
+            mesh_llm_membership::NodeRole::Worker => "Worker",
+            mesh_llm_membership::NodeRole::Host { .. } => "Host",
+            mesh_llm_membership::NodeRole::Client => "Client",
+        };
+        let mut node_total_tps = 0f64;
+        let mut node_models = Vec::new();
+        for hint in &peer.advertised_model_throughput {
+            let tps = hint.avg_tokens_per_second_milli as f64 / 1000.0;
+            node_total_tps += tps;
+            fleet_total_tps += tps;
+            let entry = model_aggregate
+                .entry(hint.model_name.clone())
+                .or_insert((0.0, 0));
+            entry.0 += tps;
+            entry.1 += hint.throughput_samples;
+            node_models.push(FleetModelThroughput {
+                model: hint.model_name.clone(),
+                avg_tokens_per_second: tps,
+                samples: hint.throughput_samples,
+            });
+        }
+        // cumulative tokens from gossip
+        let cumulative_completion = peer.cumulative_completion_tokens;
+        let cumulative_prompt = peer.cumulative_prompt_tokens;
+        fleet_cumulative_completion =
+            fleet_cumulative_completion.saturating_add(cumulative_completion.unwrap_or(0));
+        fleet_cumulative_prompt =
+            fleet_cumulative_prompt.saturating_add(cumulative_prompt.unwrap_or(0));
+
+        nodes.push(FleetNodeMetrics {
+            node_id: hex::encode(peer.id.as_bytes()),
+            hostname: peer.hostname.clone(),
+            role: role_str.to_string(),
+            total_avg_tokens_per_second: node_total_tps,
+            cumulative_completion_tokens: cumulative_completion,
+            cumulative_prompt_tokens: cumulative_prompt,
+            models: node_models,
+        });
+    }
+
+    // Include this node's own counters so a one-node fleet is non-zero and
+    // the serving node handling this request is always represented.
+    {
+        let local_role_str = match node.role().await {
+            mesh_llm_membership::NodeRole::Worker => "Worker",
+            mesh_llm_membership::NodeRole::Host { .. } => "Host",
+            mesh_llm_membership::NodeRole::Client => "Client",
+        };
+        let global_snap = node.routing_metrics.status_snapshot(0);
+        let local_cumulative = global_snap.cumulative_completion_tokens;
+        let mut local_total_tps = 0f64;
+        let local_model_snapshots = node.routing_metrics.model_snapshots();
+        // Use local-production tps only (same basis as cumulative_completion_tokens
+        // and as the peer rows that use advertised provider throughput). Filter to
+        // per-target snapshots whose kind is "local" so forwarded and endpoint
+        // requests do not inflate this node's fleet row (P2g).
+        let mut local_models: Vec<FleetModelThroughput> = local_model_snapshots
+            .iter()
+            .filter_map(|(model_name, snap)| {
+                let local_tps: f64 = snap
+                    .targets
+                    .iter()
+                    .filter(|t| t.kind == "local")
+                    .filter_map(|t| t.avg_tokens_per_second)
+                    .sum();
+                let local_samples: u64 = snap
+                    .targets
+                    .iter()
+                    .filter(|t| t.kind == "local")
+                    .map(|t| t.throughput_samples)
+                    .sum();
+                if local_tps <= 0.0 {
+                    return None;
+                }
+                local_total_tps += local_tps;
+                fleet_total_tps += local_tps;
+                let entry = model_aggregate
+                    .entry(model_name.clone())
+                    .or_insert((0.0, 0));
+                entry.0 += local_tps;
+                entry.1 += local_samples;
+                Some(FleetModelThroughput {
+                    model: model_name.clone(),
+                    avg_tokens_per_second: local_tps,
+                    samples: local_samples,
+                })
+            })
+            .collect();
+        local_models.sort_by(|a, b| a.model.cmp(&b.model));
+        fleet_cumulative_completion = fleet_cumulative_completion.saturating_add(local_cumulative);
+        nodes.push(FleetNodeMetrics {
+            node_id: hex::encode(node.id().as_bytes()),
+            hostname: None,
+            role: local_role_str.to_string(),
+            total_avg_tokens_per_second: local_total_tps,
+            cumulative_completion_tokens: if local_cumulative > 0 {
+                Some(local_cumulative)
+            } else {
+                None
+            },
+            cumulative_prompt_tokens: None,
+            models: local_models,
+        });
+    }
+
+    let model_totals = {
+        let mut totals: Vec<FleetModelThroughput> = model_aggregate
+            .into_iter()
+            .map(|(model, (tps, samples))| FleetModelThroughput {
+                model,
+                avg_tokens_per_second: tps,
+                samples,
+            })
+            .collect();
+        totals.sort_by(|a, b| a.model.cmp(&b.model));
+        totals
+    };
+
+    respond_json(
+        stream,
+        200,
+        &FleetMetricsResponse {
+            nodes,
+            fleet_total_avg_tokens_per_second: fleet_total_tps,
+            fleet_cumulative_completion_tokens: fleet_cumulative_completion,
+            fleet_cumulative_prompt_tokens: fleet_cumulative_prompt,
+            model_totals,
+            token_source: "http-routed",
+        },
+    )
+    .await
+}
+
+// ─── Mesh policy (Phase 2.2) ─────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct SetMeshPolicyRequest {
+    policy_payload_bytes: String, // base64
+    signature: String,            // base64
+}
+
+#[derive(Debug, Serialize)]
+struct SetMeshPolicyResponse {
+    accepted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_gen: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+async fn handle_set_mesh_policy(
+    stream: &mut TcpStream,
+    state: &MeshApi,
+    body: &str,
+) -> anyhow::Result<()> {
+    if !ensure_loopback_control_caller(stream).await? {
+        return Ok(());
+    }
+    let request: SetMeshPolicyRequest = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(_) => return respond_error(stream, 400, "Invalid JSON body").await,
+    };
+    use base64::Engine;
+    let payload_bytes =
+        match base64::engine::general_purpose::STANDARD.decode(&request.policy_payload_bytes) {
+            Ok(b) => b,
+            Err(_) => {
+                return respond_error(stream, 400, "Invalid base64 for policy_payload_bytes").await;
+            }
+        };
+    let signature = match base64::engine::general_purpose::STANDARD.decode(&request.signature) {
+        Ok(b) => b,
+        Err(_) => return respond_error(stream, 400, "Invalid base64 for signature").await,
+    };
+    let policy = crate::proto::node::SignedMeshPolicy {
+        policy_payload_bytes: payload_bytes,
+        signature,
+    };
+    let policy_store = state.policy_store();
+    // Determine which owner IDs are authorised to control this node.
+    // Only the node's own verified owner identity may push policy via the
+    // management API (the gossip path uses the applicator's list instead).
+    let (authorized_owner_ids, node_mesh_id, state_dir, applicator) = {
+        let inner = state.inner.lock().await;
+        let owner_id: Vec<String> = inner
+            .node
+            .local_verified_owner_id()
+            .await
+            .into_iter()
+            .collect();
+        let mesh_id = inner.node.mesh_id().await;
+        let dir = inner.node.identity_state_dir.clone();
+        let applicator = inner
+            .node
+            .policy_applicator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        (owner_id, mesh_id, dir, applicator)
+    };
+    let Some(state_dir) = state_dir.or_else(|| crate::mesh::identity_state_dir().ok()) else {
+        return respond_error(stream, 500, "Fleet policy state directory unavailable").await;
+    };
+    let result = policy_store
+        .update(
+            policy,
+            &authorized_owner_ids,
+            node_mesh_id.as_deref(),
+            &state_dir,
+        )
+        .await;
+    let response = match &result {
+        crate::policy::PolicyUpdateResult::Accepted { policy_gen, .. } => SetMeshPolicyResponse {
+            accepted: true,
+            active_gen: Some(*policy_gen),
+            reason: None,
+        },
+        crate::policy::PolicyUpdateResult::Stale { current_gen } => SetMeshPolicyResponse {
+            accepted: false,
+            active_gen: Some(*current_gen),
+            reason: Some(format!("policy_gen <= current gen {current_gen}")),
+        },
+        crate::policy::PolicyUpdateResult::Invalid(msg) => SetMeshPolicyResponse {
+            accepted: false,
+            active_gen: None,
+            reason: Some(msg.clone()),
+        },
+        crate::policy::PolicyUpdateResult::PersistenceFailed(error) => {
+            tracing::warn!("fleet policy: management persistence failed: {error:#}");
+            return respond_error(stream, 500, "Could not persist fleet policy").await;
+        }
+    };
+    if let (
+        Some(applicator),
+        crate::policy::PolicyUpdateResult::Accepted {
+            applied: Some(payload),
+            ..
+        },
+    ) = (applicator, result)
+    {
+        tokio::spawn(async move {
+            applicator.apply_policy_payload(&payload).await;
+        });
+    }
+    let status = if response.accepted { 200 } else { 409 };
+    respond_json(stream, status, &response).await
+}
+
+#[derive(Debug, Serialize)]
+struct GetMeshPolicyResponse {
+    has_policy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_gen: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issued_at_unix_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at_unix_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_intents: Option<Vec<GetMeshPolicyIntent>>,
+}
+
+#[derive(Debug, Serialize)]
+struct GetMeshPolicyIntent {
+    canonical_model_ref: String,
+    action: String,
+}
+
+async fn handle_get_mesh_policy(stream: &mut TcpStream, state: &MeshApi) -> anyhow::Result<()> {
+    if !ensure_loopback_control_caller(stream).await? {
+        return Ok(());
+    }
+    let current = state.policy_store().current().await;
+    let response = match current {
+        None => GetMeshPolicyResponse {
+            has_policy: false,
+            policy_gen: None,
+            owner_id: None,
+            issued_at_unix_ms: None,
+            expires_at_unix_ms: None,
+            model_intents: None,
+        },
+        Some(stored) => {
+            use crate::proto::node::MeshModelIntentAction;
+            let intents = stored
+                .payload
+                .model_intents
+                .iter()
+                .map(|i| GetMeshPolicyIntent {
+                    canonical_model_ref: i.canonical_model_ref.clone(),
+                    action: match MeshModelIntentAction::try_from(i.action) {
+                        Ok(MeshModelIntentAction::Ensure) => "ensure".to_string(),
+                        Ok(MeshModelIntentAction::Drain) => "drain".to_string(),
+                        _ => "unspecified".to_string(),
+                    },
+                })
+                .collect();
+            GetMeshPolicyResponse {
+                has_policy: true,
+                policy_gen: Some(stored.payload.policy_gen),
+                owner_id: Some(stored.payload.owner_id.clone()),
+                issued_at_unix_ms: Some(stored.payload.issued_at_unix_ms),
+                expires_at_unix_ms: Some(stored.payload.expires_at_unix_ms),
+                model_intents: Some(intents),
+            }
+        }
+    };
+    respond_json(stream, 200, &response).await
 }
 
 #[cfg(test)]

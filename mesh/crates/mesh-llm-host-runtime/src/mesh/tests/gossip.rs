@@ -58,6 +58,7 @@ pub(crate) fn test_announcement(ts: Option<u64>) -> PeerAnnouncement {
         direct_admission_proof: None,
         artifact_transfer_supported: true,
         stage_protocol_generation_supported: true,
+        stage_protocol_v17_supported: false,
         stage_status_list_supported: true,
         local_gguf_content_id_supported: true,
         decode_batch_policy_supported: true,
@@ -73,6 +74,8 @@ pub(crate) fn test_announcement(ts: Option<u64>) -> PeerAnnouncement {
         latency_observer_id: None,
         inference_admission_state: None,
         claimed_log_head: None,
+        cumulative_completion_tokens: None,
+        cumulative_prompt_tokens: None,
     }
 }
 
